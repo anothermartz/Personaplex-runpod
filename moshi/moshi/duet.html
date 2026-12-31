@@ -135,7 +135,7 @@ const SCENES = {
 };
 const $ = id => document.getElementById(id);
 const cards = [...document.querySelectorAll('[data-agent]')];
-let names = ['', ''], socket, audio, tracks, playAt, sources, recorder, chunks, bubbles, running, idleTimer, ended, wasLive;
+let names = ['', ''], socket, audio, tracks, playAt, sources, recorder, chunks, bubbles, running, applied, idleTimer, ended, wasLive;
 
 cards.forEach((card, i) => {
   // The fields move into the live view and back, so edits carry over.
@@ -205,7 +205,7 @@ function remember() { try { localStorage.setItem(STORE, JSON.stringify(read()));
 
 function start(setup) {
   showError('');
-  bubbles = [null, null]; ended = wasLive = false; running = [true, true]; sources = new Set(); chunks = [];
+  bubbles = [null, null]; ended = wasLive = false; running = [true, true]; applied = setup.agents.map(a => JSON.stringify(a)); sources = new Set(); chunks = [];
   audio = new AudioContext({ sampleRate: RATE });
   audio.resume();
   playAt = 0;
@@ -220,8 +220,9 @@ function start(setup) {
     card.className = 'card speaker ' + 'ab'[i];
     card.innerHTML = '<div class="orb" aria-hidden="true"></div><h2></h2><div class="row volume"><span>Volume</span><input type="range" min="0" max="1.5" step="0.05" value="1"></div>'
       + '<div class="row" style="margin-top: 14px"><button type="button" class="toggle"></button></div>'
-      + '<details><summary>Change prompt or voice</summary><div><label class="check"><input type="checkbox" checked> Remember the chat so far</label>'
-      + '<div class="row" style="margin-top: 14px"><button type="button" class="apply">Apply now</button></div></div></details>';
+      + '<details><summary>Change prompt or voice</summary><div><label class="check"><input type="checkbox"> Keep their memory of the chat</label>'
+      + '<p class="hint">Leave this off for a real change of character. With it on, they tend to stay who they were.</p>'
+      + '<div class="row" style="margin-top: 14px"><button type="button" class="apply">Restart with this</button></div></div></details>';
     card.querySelector('.orb').textContent = [...name][0].toUpperCase();
     card.querySelector('h2').textContent = name;
     const slider = card.querySelector('input');
@@ -230,7 +231,7 @@ function start(setup) {
     const keep = card.querySelector('[type=checkbox]');
     card.querySelector('details > div').prepend($('fields' + i));
     card.querySelector('.toggle').onclick = () => running[i] ? send({ type: 'stop', agents: [i] }) : startAgents([i]);
-    card.querySelector('.apply').onclick = () => startAgents([i]);
+    card.querySelector('.apply').onclick = () => startAgents([i], true);
     $('speakers').append(card);
     return { input: pan, meter, card, keep, slider, orb: card.querySelector('.orb') };
   });
@@ -335,12 +336,15 @@ function draw() {
 
 function send(command) { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(command)); }
 
-function startAgents(which) {
+// An agent with nothing changed carries on where it was, unless it is asked to restart.
+function startAgents(which, restart = false) {
   $('notice').hidden = true;
   const setup = read();
-  send({ type: 'start', agents: which.map(i => ({ ...setup.agents[i], index: i, remember: tracks[i].keep.checked })) });
+  const keeps = i => tracks[i].keep.checked || (!restart && applied[i] === JSON.stringify(setup.agents[i]));
+  send({ type: 'start', agents: which.map(i => ({ ...setup.agents[i], index: i, remember: keeps(i) })) });
   for (const i of which) {
-    tracks[i].keep.checked = true;
+    applied[i] = JSON.stringify(setup.agents[i]);
+    tracks[i].keep.checked = false;
     tracks[i].card.querySelector('details').open = false;
   }
   showNames();
