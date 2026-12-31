@@ -85,6 +85,12 @@ button.stop { border-color: #9a3b3b; color: #9a3b3b; }
         <input class="grow" type="text" id="opening" maxlength="300">
       </div>
       <p class="hint">Said word for word to get things going. Leave it empty to let them start by themselves.</p>
+      <label for="limit">Longest turn</label>
+      <select id="limit" style="width: auto">
+        <option value="10">10 seconds</option><option value="20">20 seconds</option>
+        <option value="40">40 seconds</option><option value="0">No limit</option>
+      </select>
+      <p class="hint">After this long, an agent finishes its sentence and lets the other one speak.</p>
     </div>
     <div class="row actions"><button class="main" id="start">Start conversation</button></div>
   </form>
@@ -160,12 +166,13 @@ function fill(setup) {
   });
   $('opening').value = setup.opening;
   $('first').value = setup.first || 0;
+  $('limit').value = setup.turn_limit ?? 20;
   showNames();
 }
 function read() {
   return {
     agents: [0, 1].map(i => ({ name: $('name' + i).value.trim(), voice: $('voice' + i).value, prompt: $('prompt' + i).value })),
-    opening: $('opening').value, first: +$('first').value,
+    opening: $('opening').value, first: +$('first').value, turn_limit: +$('limit').value,
   };
 }
 function showNames() {

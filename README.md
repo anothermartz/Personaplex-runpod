@@ -36,5 +36,6 @@ Click **Listen to two agents talk to each other** at the top of the page, or add
 
 * Both agents run on one pod and share one copy of the model. Choose a GPU with at least **24GB** of VRAM.
 * Only one conversation runs at a time, either yours or theirs.
+* If one agent talks for too long, it finishes its sentence and lets the other one speak. Set how long under **Longest turn**.
 * You don't need a microphone. You can set each volume, make an agent say a line, and download the recording at the end.
 * Stop and start each agent, or both. You can change an agent's prompt or voice at any time, which restarts it without its memory of the chat unless you choose to keep it.

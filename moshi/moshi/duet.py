@@ -6,7 +6,8 @@ only listens: it gets the two voices as separate tracks, plus their text.
 
 WebSocket protocol of /api/duet:
   client -> server, JSON:
-    {"agents": [{"name", "voice", "prompt"}, {...}], "opening": str, "first": 0 | 1}   (once)
+    {"agents": [{"name", "voice", "prompt"}, {...}], "opening": str, "first": 0 | 1,
+     "turn_limit": seconds, 0 for none}   (once)
     {"type": "stop", "agents": [0, 1]}   (either or both)
     {"type": "start", "agents": [{"index", "name", "voice", "prompt", "remember"}, ...]}
         Also applies a new prompt to an agent that is running. A stopped agent with nothing
@@ -35,6 +36,9 @@ WORD_START = 0  # text token right before a word
 FRAME_SECONDS = 0.08
 # How far ahead of real time to generate, to absorb network and GPU hiccups.
 LEAD_SECONDS = 0.5
+# Pace of the lines an agent is made to say.
+FRAMES_PER_CHAR = 0.9
+FRAMES_PER_BREAK = 4
 MAX_PROMPT_CHARS = 1000
 MAX_LINE_CHARS = 300
 
@@ -56,9 +60,65 @@ def script_line(tokenizer, line: str) -> list[int]:
         tokens = tokenizer.encode(word)
         frames += [WORD_START, *tokens]
         # About 14 characters per second, and a short breath after punctuation.
-        length = round(0.9 * len(word)) + (4 if word[-1] in ".,;:!?" else 0)
+        length = round(FRAMES_PER_CHAR * len(word)) + (FRAMES_PER_BREAK if word[-1] in ".,;:!?" else 0)
         frames += [PAD] * max(1, length - len(tokens) - 1)
     return frames
+
+
+class TurnKeeper:
+    """Makes an agent that has talked for too long give the other one a chance.
+
+    Works on the text, frame by frame. An agent that goes over the limit is held at the end of
+    its sentence, or a little later wherever a word ends. It may speak again once the other has
+    said something and paused, when the other goes over the limit too, or when nobody talks.
+    """
+
+    PAUSE = 13  # frames without a word that end a turn, about 1 second
+    OVERTIME = 100  # longest wait for the end of a sentence, 8 seconds
+    FADE = 8  # frames for the voice to finish the last word before it is silenced
+    GIVE_UP = 50  # frames to wait for the other one to say something, 4 seconds
+
+    def __init__(self, limit_seconds: float):
+        self.limit = round(limit_seconds / FRAME_SECONDS)
+        self.frame = 0
+        self.began: list[int | None] = [None, None]  # when the current turn began
+        self.last_word = [0, 0]
+        self.held: int | None = None
+        self.held_since = 0
+        self.other_spoke = False
+
+    def update(self, pieces: list[str], running: list[bool]) -> None:
+        """Take the raw text pieces of one frame, empty where an agent wrote nothing."""
+        self.frame += 1
+        for agent, piece in enumerate(pieces):
+            if piece:
+                if self.began[agent] is None:
+                    self.began[agent] = self.frame
+                self.last_word[agent] = self.frame
+            elif self.frame - self.last_word[agent] >= self.PAUSE:
+                self.began[agent] = None
+        if not self.limit or not all(running):
+            self.held = None
+            return
+        if self.held is not None:
+            other = 1 - self.held
+            waited = self.frame - self.held_since
+            if self.began[other] is not None:
+                self.other_spoke = self.other_spoke or bool(pieces[other])
+            elif self.other_spoke or waited >= self.GIVE_UP:
+                self.held = None
+        for agent, piece in enumerate(pieces):
+            if agent == self.held or self.began[agent] is None:
+                continue
+            over = self.frame - self.began[agent] - self.limit
+            if over >= 0 and (piece.endswith((".", "?", "!")) or
+                              (over >= self.OVERTIME and not piece)):
+                self.held, self.held_since, self.other_spoke = agent, self.frame, False
+                self.began[agent] = None
+                break
+
+    def silent(self, agent: int) -> bool:
+        return agent == self.held and self.frame - self.held_since >= self.FADE
 
 
 def parse_agent(agent, number: int, voices: list[str]) -> dict:
@@ -73,7 +133,7 @@ def parse_agent(agent, number: int, voices: list[str]) -> dict:
     return {"name": name, "prompt": prompt, "voice": agent["voice"]}
 
 
-def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int]:
+def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int, float]:
     try:
         agents = [parse_agent(agent, number, voices)
                   for number, agent in enumerate(setup["agents"], start=1)]
@@ -81,18 +141,21 @@ def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int]:
             raise DuetError("Exactly two agents are needed.")
         first = 1 if setup.get("first") == 1 else 0
         opening = str(setup.get("opening") or "").strip()[:MAX_LINE_CHARS]
-        return agents, opening, first
-    except (KeyError, TypeError, AttributeError) as err:
+        turn_limit = min(max(float(setup.get("turn_limit", 20)), 0.0), 600.0)
+        return agents, opening, first, turn_limit
+    except (KeyError, TypeError, ValueError, AttributeError) as err:
         raise DuetError("The page sent an invalid setup. Reload it and try again.") from err
 
 
 class Duet:
     """The conversation loop. `state` is the ServerState, already switched to two rows."""
 
-    def __init__(self, state, agents: list[dict], opening: str, first: int):
+    def __init__(self, state, agents: list[dict], opening: str, first: int,
+                 turn_limit: float):
         self.state = state
         self.agents = agents
         self.running = [True, True]
+        self.turns = TurnKeeper(turn_limit)
         # Text tokens each agent is made to say. Empty means it speaks freely.
         self.scripts: list[deque[int]] = [deque(), deque()]
         if opening:
@@ -149,6 +212,10 @@ class Duet:
                 state.lm_gen.force_silence(row)
             elif script:
                 state.lm_gen.force_text_token(row, script.popleft())
+            elif self.turns.silent(row):
+                state.lm_gen.force_silence(row)
+            elif self.turns.held == row:
+                state.lm_gen.force_text_token(row, PAD)
         tokens = state.lm_gen.step(codes)
         if tokens is None:
             return None
@@ -166,6 +233,9 @@ class Duet:
             silent = token in (PAD, WORD_START) or not self.running[row]
             piece = "" if silent else state.text_tokenizer.id_to_piece(token)
             texts.append(piece.replace("▁", " "))
+        # A line it was asked to say is never cut off.
+        self.turns.update(
+            ["" if self.scripts[row] else texts[row] for row in range(2)], self.running)
         return samples.tobytes(), texts
 
 
@@ -177,13 +247,13 @@ async def handle_duet(state, request: web.Request) -> web.WebSocketResponse:
             setup = await ws.receive_json(timeout=30)
         except (TypeError, ValueError, asyncio.TimeoutError):
             return ws
-        agents, opening, first = parse_setup(setup, list_voices(state.voice_prompt_dir))
+        agents, opening, first, turn_limit = parse_setup(setup, list_voices(state.voice_prompt_dir))
         if not state.lm_gen.pin_system_prompt:
             raise DuetError("Two-agent chat needs the server to run with --pin-system-prompt.")
         if state.lock.locked():
             raise DuetError("Another conversation is running on this pod. End it first.")
         async with state.lock:
-            await _run(state, ws, agents, opening, first)
+            await _run(state, ws, agents, opening, first, turn_limit)
     except DuetError as err:
         if not ws.closed:
             await ws.send_json({"type": "error", "message": str(err)})
@@ -203,13 +273,13 @@ async def handle_duet(state, request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-async def _run(state, ws, agents, opening, first) -> None:
+async def _run(state, ws, agents, opening, first, turn_limit) -> None:
     await ws.send_json({"type": "status", "message": "Getting both agents ready. "
                         "The first time takes a little longer."})
     await asyncio.sleep(0.05)  # let the message go out, the next steps block the event loop
     try:
         state.set_batch_size(2)
-        duet = Duet(state, agents, opening, first)
+        duet = Duet(state, agents, opening, first, turn_limit)
         duet.prefill()
     except torch.cuda.OutOfMemoryError as err:
         raise DuetError("This GPU doesn't have enough memory for two agents. "
