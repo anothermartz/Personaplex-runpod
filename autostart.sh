@@ -86,7 +86,11 @@ STAMP="$ENV_DIR/requirements.id"
 if [ -d "$ENV_DIR" ] && { [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" = "$REQUIREMENTS_ID" ]; } && check_env; then
     source "$ENV_DIR/bin/activate"
 else
-    echo "Building $ENV_DIR (this takes a few minutes)..."
+    if [ "$ENV_DIR" = "venv_blackwell" ]; then
+        echo "Building $ENV_DIR. This can take up to 40 minutes on RTX 50-series and RTX PRO Blackwell cards..."
+    else
+        echo "Building $ENV_DIR (this takes a few minutes)..."
+    fi
     rm -rf "$ENV_DIR"
     if ! build_env || ! check_env; then
         echo "ERROR: Setup did not finish, see the messages above. Restart the pod to try again, or try a different GPU."
