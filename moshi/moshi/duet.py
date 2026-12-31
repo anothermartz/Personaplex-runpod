@@ -7,12 +7,14 @@ only listens: it gets the two voices as separate tracks, plus their text.
 WebSocket protocol of /api/duet:
   client -> server, JSON:
     {"agents": [{"name", "voice", "prompt"}, {...}], "opening": str, "first": 0 | 1,
-     "turn_limit": seconds, 0 for none}   (once)
+     "auto_turns": bool, "turn_limit": seconds}   (once)
     {"type": "stop", "agents": [0, 1]}   (either or both)
     {"type": "start", "agents": [{"index", "name", "voice", "prompt", "remember"}, ...]}
         Also applies a new prompt to an agent that is running. A stopped agent with nothing
         changed carries on where it was, unless "remember" is false.
     {"type": "say", "agent": 0 | 1, "text": str}
+    {"type": "floor", "agent": 0 | 1}   (the other one stops talking and this one goes on)
+    {"type": "turns", "auto": bool, "limit": seconds}
   server -> client:
     JSON {"type": "status" | "live" | "running" | "text" | "speed" | "notice" | "error", ...}
     binary: one frame of agent 0 then one frame of agent 1, 16-bit PCM, 24 kHz mono each
@@ -90,12 +92,14 @@ def natural_line(tokenizer, line: str) -> list[int]:
 
 
 class TurnKeeper:
-    """Makes an agent that has talked for too long give the other one a chance.
+    """Passes the floor from one agent to the other, on request or by itself.
 
-    Works on the text, frame by frame. An agent that goes over the limit is held at the end of
+    Works on the text, frame by frame. Unless `auto` is on, it only acts on `give_floor`.
+    With `auto`, an agent that goes over the limit is held at the end of
     its sentence, or a little later wherever a word ends. It may speak again once the other has
     said a few words and paused, when the other goes over the limit too, or when nobody talks.
-    It also tells who to nudge when the other doesn't take the floor, or when both are silent.
+    It also tells who to nudge when the other doesn't take the floor, or, with `auto`, when both
+    are silent.
     """
 
     PAUSE = 13  # frames without a word that end a turn, about 1 second
@@ -106,8 +110,9 @@ class TurnKeeper:
     GIVE_UP = 90  # frames to wait for the other one, 7 seconds
     SILENCE = 50  # frames without a word from anyone before a nudge, 4 seconds
 
-    def __init__(self, limit_seconds: float):
-        self.limit = round(limit_seconds / FRAME_SECONDS)
+    def __init__(self, auto: bool, limit_seconds: float):
+        self.set_auto(auto, limit_seconds)
+        self.floor_for: int | None = None  # who was given the floor, until the other is held
         self.frame = 0
         self.began: list[int | None] = [None, None]  # when the current turn began
         self.last_word = [0, 0]
@@ -116,6 +121,24 @@ class TurnKeeper:
         self.other_words = 0
         self.nudged = False
         self.last_nudge = 0
+
+    def set_auto(self, auto: bool, limit_seconds: float) -> None:
+        if getattr(self, "auto", False) and not auto:
+            self.held = None  # let go of whoever was being held back
+        self.auto = auto
+        self.limit = round(limit_seconds / FRAME_SECONDS)
+
+    def give_floor(self, agent: int) -> None:
+        if self.held == agent:
+            self.held = None
+        if self.held is None:
+            self.floor_for = agent
+
+    def hold(self, agent: int) -> None:
+        self.held, self.held_since = agent, self.frame
+        self.other_words, self.nudged = 0, False
+        self.began[agent] = None
+        self.floor_for = None
 
     def talking(self, agent: int) -> bool:
         return self.began[agent] is not None
@@ -134,7 +157,7 @@ class TurnKeeper:
             elif self.frame - self.last_word[agent] >= self.PAUSE:
                 self.began[agent] = None
         if not all(running):
-            self.held = None
+            self.held = self.floor_for = None
             return None
         nudge = None
         if self.held is not None:
@@ -147,19 +170,21 @@ class TurnKeeper:
                 elif waited >= self.NUDGE and not self.nudged:
                     self.nudged = True
                     nudge = other
-        elif self.frame - max(*self.last_word, self.last_nudge) >= self.SILENCE:
+        elif self.auto and self.frame - max(*self.last_word, self.last_nudge) >= self.SILENCE:
             nudge = 0 if self.last_word[1] > self.last_word[0] else 1
         if nudge is not None:
             self.last_nudge = self.frame
+        if self.floor_for is not None:
+            if not pieces[1 - self.floor_for]:  # not in the middle of a word
+                self.hold(1 - self.floor_for)
+            return nudge
         for agent, piece in enumerate(pieces):
-            if not self.limit or agent == self.held or not self.talking(agent):
+            if not self.auto or agent == self.held or not self.talking(agent):
                 continue
             over = self.frame - self.began[agent] - self.limit
             if over >= 0 and (piece.endswith((".", "?", "!")) or
                               (over >= self.OVERTIME and not piece)):
-                self.held, self.held_since = agent, self.frame
-                self.other_words, self.nudged = 0, False
-                self.began[agent] = None
+                self.hold(agent)
                 break
         return nudge
 
@@ -179,7 +204,11 @@ def parse_agent(agent, number: int, voices: list[str]) -> dict:
     return {"name": name, "prompt": prompt, "voice": agent["voice"]}
 
 
-def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int, float]:
+def parse_turn_limit(value) -> float:
+    return min(max(float(value), 3.0), 600.0)
+
+
+def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int, TurnKeeper]:
     try:
         agents = [parse_agent(agent, number, voices)
                   for number, agent in enumerate(setup["agents"], start=1)]
@@ -187,8 +216,9 @@ def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int, float]:
             raise DuetError("Exactly two agents are needed.")
         first = 1 if setup.get("first") == 1 else 0
         opening = str(setup.get("opening") or "").strip()[:MAX_LINE_CHARS]
-        turn_limit = min(max(float(setup.get("turn_limit", 10)), 0.0), 600.0)
-        return agents, opening, first, turn_limit
+        turns = TurnKeeper(setup.get("auto_turns") is True,
+                           parse_turn_limit(setup.get("turn_limit", 10)))
+        return agents, opening, first, turns
     except (KeyError, TypeError, ValueError, AttributeError) as err:
         raise DuetError("The page sent an invalid setup. Reload it and try again.") from err
 
@@ -197,11 +227,11 @@ class Duet:
     """The conversation loop. `state` is the ServerState, already switched to two rows."""
 
     def __init__(self, state, agents: list[dict], opening: str, first: int,
-                 turn_limit: float):
+                 turns: TurnKeeper):
         self.state = state
         self.agents = agents
         self.running = [True, True]
-        self.turns = TurnKeeper(turn_limit)
+        self.turns = turns
         # Text tokens each agent is made to say. Empty means it speaks freely.
         self.scripts: list[deque[int]] = [deque(), deque()]
         # Lines to say once the agent has finished its sentence, and for how long they waited.
@@ -218,6 +248,11 @@ class Duet:
         if not self.running[agent]:
             raise DuetError(f"{self.agents[agent]['name']} is stopped. Start them first.")
         self.lines[agent].append(line)
+
+    def give_floor(self, agent: int) -> None:
+        self.scripts[1 - agent].clear()
+        self.lines[1 - agent].clear()
+        self.turns.give_floor(agent)
 
     def start_lines(self, texts: list[str]) -> None:
         """Begin the lines that were asked for. Said in the middle of a sentence, they garble."""
@@ -320,13 +355,13 @@ async def handle_duet(state, request: web.Request) -> web.WebSocketResponse:
             setup = await ws.receive_json(timeout=30)
         except (TypeError, ValueError, asyncio.TimeoutError):
             return ws
-        agents, opening, first, turn_limit = parse_setup(setup, list_voices(state.voice_prompt_dir))
+        agents, opening, first, turns = parse_setup(setup, list_voices(state.voice_prompt_dir))
         if not state.lm_gen.pin_system_prompt:
             raise DuetError("Two-agent chat needs the server to run with --pin-system-prompt.")
         if state.lock.locked():
             raise DuetError("Another conversation is running on this pod. End it first.")
         async with state.lock:
-            await _run(state, ws, agents, opening, first, turn_limit)
+            await _run(state, ws, agents, opening, first, turns)
     except DuetError as err:
         if not ws.closed:
             await ws.send_json({"type": "error", "message": str(err)})
@@ -346,13 +381,13 @@ async def handle_duet(state, request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-async def _run(state, ws, agents, opening, first, turn_limit) -> None:
+async def _run(state, ws, agents, opening, first, turns) -> None:
     await ws.send_json({"type": "status", "message": "Getting both agents ready. "
                         "The first time takes a little longer."})
     await asyncio.sleep(0.05)  # let the message go out, the next steps block the event loop
     try:
         state.set_batch_size(2)
-        duet = Duet(state, agents, opening, first, turn_limit)
+        duet = Duet(state, agents, opening, first, turns)
         duet.prefill()
         solo_temperature = state.lm_gen.temp_text
     except torch.cuda.OutOfMemoryError as err:
@@ -366,6 +401,15 @@ async def _run(state, ws, agents, opening, first, turn_limit) -> None:
         kind = command["type"]
         if kind == "say":
             duet.say(1 if command["agent"] == 1 else 0, str(command["text"])[:MAX_LINE_CHARS])
+            return
+        if kind == "floor":
+            agent = 1 if command["agent"] == 1 else 0
+            if not all(duet.running):
+                raise DuetError("Both agents have to be running to pass the floor.")
+            duet.give_floor(agent)
+            return
+        if kind == "turns":
+            duet.turns.set_auto(command["auto"] is True, parse_turn_limit(command["limit"]))
             return
         try:
             if kind == "stop":

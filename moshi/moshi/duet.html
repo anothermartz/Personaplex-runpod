@@ -85,12 +85,18 @@ button.stop { border-color: #9a3b3b; color: #9a3b3b; }
         <input class="grow" type="text" id="opening" maxlength="300">
       </div>
       <p class="hint">Said word for word to get things going. Leave it empty to let them start by themselves.</p>
-      <label for="limit">Longest turn</label>
-      <select id="limit" style="width: auto">
-        <option value="10">10 seconds</option><option value="20">20 seconds</option>
-        <option value="40">40 seconds</option><option value="0">No limit</option>
-      </select>
-      <p class="hint">After this long, an agent finishes its sentence and lets the other one speak. Short turns keep them from repeating themselves.</p>
+    </div>
+    <div class="card wide" id="turnsBefore">
+      <div id="turns">
+        <div class="row">
+          <label class="check" style="margin: 0"><input type="checkbox" id="auto"> <b>Auto turns</b></label>
+          <label class="check" for="limit" style="margin: 0">Longest turn</label>
+          <select id="limit" style="width: auto">
+            <option value="10">10 seconds</option><option value="20">20 seconds</option><option value="40">40 seconds</option>
+          </select>
+        </div>
+        <p class="hint">Off: they talk however they like, and may talk over each other or get stuck. On: an agent that talks for too long finishes its sentence and lets the other one speak, and silences are filled. You can change this during the conversation.</p>
+      </div>
     </div>
     <div class="row actions"><button class="main" id="start">Start conversation</button></div>
   </form>
@@ -104,6 +110,7 @@ button.stop { border-color: #9a3b3b; color: #9a3b3b; }
       <button id="stopBoth" type="button">Stop both</button>
     </div>
     <div class="card wide" style="margin-top: 20px"><div id="transcript"></div></div>
+    <div class="card wide" id="turnsLive" style="margin-top: 20px"></div>
     <form class="card wide" id="sayForm">
       <label for="line">Make one of them say something</label>
       <div class="row">
@@ -166,13 +173,13 @@ function fill(setup) {
   });
   $('opening').value = setup.opening;
   $('first').value = setup.first || 0;
-  $('limit').value = setup.turn_limit ?? 10;
+  if ('auto_turns' in setup) { $('auto').checked = setup.auto_turns; $('limit').value = setup.turn_limit; }
   showNames();
 }
 function read() {
   return {
     agents: [0, 1].map(i => ({ name: $('name' + i).value.trim(), voice: $('voice' + i).value, prompt: $('prompt' + i).value })),
-    opening: $('opening').value, first: +$('first').value, turn_limit: +$('limit').value,
+    opening: $('opening').value, first: +$('first').value, auto_turns: $('auto').checked, turn_limit: +$('limit').value,
   };
 }
 function showNames() {
@@ -229,7 +236,7 @@ function start(setup) {
     const card = document.createElement('div');
     card.className = 'card speaker ' + 'ab'[i];
     card.innerHTML = '<div class="orb" aria-hidden="true"></div><h2></h2><div class="row volume"><span>Volume</span><input type="range" min="0" max="1.5" step="0.05" value="1"></div>'
-      + '<div class="row" style="margin-top: 14px"><button type="button" class="toggle"></button></div>'
+      + '<div class="row" style="margin-top: 14px"><button type="button" class="toggle"></button><button type="button" class="floor"></button></div>'
       + '<details><summary>Change prompt or voice</summary><div><label class="check"><input type="checkbox"> Keep their memory of the chat</label>'
       + '<p class="hint">Leave this off for a real change of character. With it on, they tend to stay who they were.</p>'
       + '<div class="row" style="margin-top: 14px"><button type="button" class="apply">Restart with this</button></div></div></details>';
@@ -241,6 +248,7 @@ function start(setup) {
     const keep = card.querySelector('[type=checkbox]');
     card.querySelector('details > div').prepend($('fields' + i));
     card.querySelector('.toggle').onclick = () => running[i] ? send({ type: 'stop', agents: [i] }) : startAgents([i]);
+    card.querySelector('.floor').onclick = () => send({ type: 'floor', agent: i });
     card.querySelector('.apply').onclick = () => startAgents([i], true);
     $('speakers').append(card);
     return { input, meter, card, keep, slider, orb: card.querySelector('.orb') };
@@ -255,6 +263,8 @@ function start(setup) {
   };
 
   $('transcript').replaceChildren();
+  $('turnsLive').append($('turns'));
+  $('turnsLive').hidden = true;
   $('notice').hidden = true;
   $('startBoth').hidden = $('stopBoth').hidden = true;
   showRunning();
@@ -289,7 +299,7 @@ function handle(message) {
     wasLive = true;
     recorder.start(1000);
     $('status').textContent = 'Live';
-    $('sayForm').hidden = $('speakers').hidden = $('startBoth').hidden = $('stopBoth').hidden = false;
+    $('sayForm').hidden = $('turnsLive').hidden = $('speakers').hidden = $('startBoth').hidden = $('stopBoth').hidden = false;
   } else if (message.type === 'speed' && running.some(Boolean)) {
     $('status').textContent = message.load > 1
       ? 'Live, but this GPU is too slow for two agents, so expect gaps' : 'Live';
@@ -372,6 +382,8 @@ function showRunning() {
     card.querySelector('.toggle').textContent = running[i] ? 'Stop' : 'Start';
     card.querySelector('.toggle').setAttribute('aria-label', `${running[i] ? 'Stop' : 'Start'} ${names[i]}`);
     card.querySelector('.apply').hidden = !running[i];
+    card.querySelector('.floor').textContent = `Let ${names[i]} speak`;
+    card.querySelector('.floor').disabled = !running.every(Boolean);
   });
   $('startBoth').disabled = running.every(Boolean);
   $('stopBoth').disabled = !running.some(Boolean);
@@ -385,6 +397,9 @@ function showRunning() {
     idleTimer = setTimeout(() => { if (recorder.state === 'recording') recorder.pause(); }, 1000);
   }
 }
+$('turns').onchange = () => {
+  if ($('setup').hidden) { send({ type: 'turns', auto: $('auto').checked, limit: +$('limit').value }); remember(); }
+};
 $('startBoth').onclick = () => startAgents([0, 1].filter(i => !running[i]));
 $('stopBoth').onclick = () => send({ type: 'stop', agents: [0, 1] });
 $('sayForm').onsubmit = event => {
@@ -406,6 +421,7 @@ function finish(problem) {
   showError(problem);
   clearTimeout(idleTimer);
   cards.forEach((card, i) => card.append($('fields' + i)));
+  $('turnsBefore').append($('turns'));
   showNames();
   socket.close();
   for (const source of sources) source.stop();
@@ -414,7 +430,7 @@ function finish(problem) {
   setTimeout(() => context.close(), 500);
   for (const { orb } of tracks) orb.style.setProperty('--level', 0);
   $('status').textContent = 'Conversation ended. Remember to stop your pod when you are done.';
-  $('startBoth').hidden = $('stopBoth').hidden = $('speakers').hidden = $('notice').hidden = $('stop').hidden = $('sayForm').hidden = true;
+  $('startBoth').hidden = $('stopBoth').hidden = $('speakers').hidden = $('notice').hidden = $('stop').hidden = $('sayForm').hidden = $('turnsLive').hidden = true;
   $('again').hidden = false;
   if (!wasLive) { $('live').hidden = true; $('setup').hidden = false; }
 }
