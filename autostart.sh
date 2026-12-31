@@ -8,6 +8,7 @@ export HF_TOKEN="${HF_TOKEN}"
 export HF_HOME="/workspace/huggingface_cache"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export TMPDIR="/workspace/tmp"
+export PYTHONUNBUFFERED=1  # Show server messages in the pod's Logs tab straight away
 mkdir -p $TMPDIR
 
 # --- 2. REPOSITORY CHECK (The Fresh Drive Fix) ---
@@ -24,7 +25,11 @@ if [ ! -d "$APP_DIR" ]; then
         exit 1
     fi
 else
-    echo "Repository found. Booting sequence initiated..."
+    echo "Repository found. Checking for updates..."
+    # Only moves forward cleanly: if you edited the files, or GitHub is down, the current copy is kept
+    if ! GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$APP_DIR" pull --ff-only; then
+        echo "WARNING: Could not update. Starting with the copy already on this drive."
+    fi
 fi
 
 # Drives set up by the older version of this script still have its folder
@@ -41,44 +46,54 @@ export PYTHONPATH="$APP_DIR/moshi"
 CURRENT_ARCH=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d ' ')
 
 if [[ "$CURRENT_ARCH" == 12.* ]]; then
-    # BLACKWELL MODE
+    # RTX 50-series and RTX PRO Blackwell cards need PyTorch 2.7 or newer, built for CUDA 12.8
     ENV_DIR="venv_blackwell"
-    echo "Routing to $ENV_DIR (Blackwell Architecture)..."
-    if [ ! -d "$ENV_DIR" ]; then
-        echo "Building clean-room Blackwell environment..."
-        python3 -m venv $ENV_DIR
-        source $ENV_DIR/bin/activate
-        
-        # 1. Install EVERYTHING from the master list (which secretly installs the wrong PyTorch)
-        pip install -r ./moshi/requirements.txt
-
-        # 2. Cleanly rip out the incompatible PyTorch that the requirements file just installed
-        pip uninstall -y torch torchvision torchaudio
-
-        # 3. THE BLACKWELL OVERRIDE: Install the pure nightly drivers
-        pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu128 --no-cache-dir
-
-        # 4. Install the UI and the Hugging Face bridges
-        pip install ./moshi/. accelerate huggingface_hub
-    else
-        source $ENV_DIR/bin/activate
-    fi
 else
-    # STANDARD MODE (Ada/Ampere)
+    # Ada/Ampere cards use the PyTorch version from requirements.txt
     ENV_DIR="venv_standard"
-    echo "Routing to $ENV_DIR (Standard Architecture)..."
-    if [ ! -d "$ENV_DIR" ]; then
-        echo "Building bridged Standard environment..."
-        python3 -m venv $ENV_DIR --system-site-packages
-        source $ENV_DIR/bin/activate
-        
-        # Install dependencies and UI
-        pip install -r ./moshi/requirements.txt
-        pip install ./moshi/. accelerate huggingface_hub
+fi
+echo "Routing to $ENV_DIR (GPU compute capability: ${CURRENT_ARCH:-unknown})..."
+
+build_env() {
+    if [ "$ENV_DIR" = "venv_blackwell" ]; then
+        python3 -m venv "$ENV_DIR" || return 1
+        source "$ENV_DIR/bin/activate"
+        pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128 || return 1
+        # requirements.txt and the app both ask for PyTorch below 2.5, which would replace the one above.
+        # So install everything except torch, and install the app without its dependencies.
+        grep -v '^torch' ./moshi/requirements.txt > "$TMPDIR/requirements-no-torch.txt"
+        pip install -r "$TMPDIR/requirements-no-torch.txt" accelerate || return 1
+        pip install --no-deps ./moshi/. || return 1
     else
-        source $ENV_DIR/bin/activate
+        python3 -m venv "$ENV_DIR" --system-site-packages || return 1
+        source "$ENV_DIR/bin/activate"
+        pip install -r ./moshi/requirements.txt || return 1
+        pip install ./moshi/. accelerate huggingface_hub || return 1
+    fi
+}
+
+# Passes only if every package is there and PyTorch can really run on this GPU
+check_env() {
+    "$ENV_DIR/bin/python" -c "
+import accelerate, aiohttp, einops, huggingface_hub, numpy, safetensors, sentencepiece, sphn, torch
+torch.ones(1, device='cuda').add_(1).item()
+print('Environment OK: PyTorch', torch.__version__, 'on', torch.cuda.get_device_name(0))"
+}
+
+# Rebuild when the environment is missing, unfinished, unusable on this GPU, or made for other requirements
+REQUIREMENTS_ID="v1 $(sha256sum < ./moshi/requirements.txt)"
+STAMP="$ENV_DIR/requirements.id"
+if [ -d "$ENV_DIR" ] && { [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" = "$REQUIREMENTS_ID" ]; } && check_env; then
+    source "$ENV_DIR/bin/activate"
+else
+    echo "Building $ENV_DIR (this takes a few minutes)..."
+    rm -rf "$ENV_DIR"
+    if ! build_env || ! check_env; then
+        echo "ERROR: Setup did not finish, see the messages above. Restart the pod to try again, or try a different GPU."
+        exit 1
     fi
 fi
+echo "$REQUIREMENTS_ID" > "$STAMP"
 
 # --- 4. VOICE MODEL CHECK ---
 if [ ! -d "$APP_DIR/voices" ]; then
