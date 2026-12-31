@@ -66,10 +66,12 @@ build_env() {
         source "$ENV_DIR/bin/activate"
         pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128 || return 1
     fi
-    # requirements.txt and the app both ask for PyTorch below 2.5, which would replace the one chosen above.
-    # So install everything except torch, and install the app without its dependencies.
+    # No other package may replace the PyTorch chosen above. requirements.txt and the app ask for a version below
+    # 2.5, and new releases of accelerate ask for a newer one. So leave torch out of the list, hold it at the
+    # version already there (pip then picks an accelerate that fits), and install the app without its dependencies.
+    python -c "from importlib.metadata import version; print('torch==' + version('torch'))" > "$TMPDIR/keep-torch.txt" || return 1
     grep -v '^torch' ./moshi/requirements.txt > "$TMPDIR/requirements-no-torch.txt"
-    pip install -r "$TMPDIR/requirements-no-torch.txt" accelerate || return 1
+    pip install -r "$TMPDIR/requirements-no-torch.txt" accelerate -c "$TMPDIR/keep-torch.txt" || return 1
     pip install --no-deps ./moshi/. || return 1
 }
 
@@ -82,7 +84,7 @@ print('Environment OK: PyTorch', torch.__version__, 'on', torch.cuda.get_device_
 }
 
 # Rebuild when the environment is missing, unfinished, unusable on this GPU, or made for other requirements
-REQUIREMENTS_ID="v2 $(sha256sum < ./moshi/requirements.txt)"
+REQUIREMENTS_ID="v3 $(sha256sum < ./moshi/requirements.txt)"
 STAMP="$ENV_DIR/requirements.id"
 if [ -d "$ENV_DIR" ] && { [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" = "$REQUIREMENTS_ID" ]; } && check_env; then
     source "$ENV_DIR/bin/activate"
