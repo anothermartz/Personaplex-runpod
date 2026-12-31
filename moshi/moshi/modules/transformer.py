@@ -263,6 +263,26 @@ def pin_kv_prefix(model: nn.Module, n: int) -> int:
     return count
 
 
+def set_kv_row_padding(model: nn.Module, padding: torch.Tensor) -> int:
+    """Hide the first `padding[b]` cached frames of row `b` in every layer that pins its prefix.
+
+    Lets rows with prompts of different lengths share one cache: shorter prompts are padded on the
+    left. RoPE only depends on relative distances, so each row behaves as if it were alone.
+    Requires a batch of more than one, and the padding must be part of the pinned prefix.
+
+    Returns:
+        The number of attention layers that were updated.
+    """
+    count = 0
+    for module in model.modules():
+        if isinstance(module, StreamingMultiheadAttention):
+            state = module._streaming_state
+            if state is not None and state.row_padding is not None:
+                state.row_padding.copy_(padding.view(-1, 1, 1, 1))
+                count += 1
+    return count
+
+
 class KVCacheResult(tp.NamedTuple):
     keys: torch.Tensor
     values: torch.Tensor
@@ -551,9 +571,13 @@ class _MHAState:
     kv_cache: tp.Union[RingKVCache, PinnedRingKVCache]
     offset: torch.Tensor
     offset_cpu: int
+    # [B, 1, 1, 1], see `set_kv_row_padding`. None when there is a single row.
+    row_padding: tp.Optional[torch.Tensor] = None
 
     def reset(self):
         self.kv_cache.reset()
+        if self.row_padding is not None:
+            self.row_padding.zero_()
         self.offset.zero_()
         self.offset_cpu = 0
 
@@ -629,6 +653,7 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
         dtype = self.in_proj_weight.dtype
         dim_per_head = self.embed_dim // self.num_heads
         kv_cache: tp.Union[RingKVCache, PinnedRingKVCache]
+        row_padding: tp.Optional[torch.Tensor] = None
         if self.kv_pin_max > 0:
             assert self.rope is not None, "KV prefix pinning requires RoPE."
             kv_cache = PinnedRingKVCache(
@@ -636,6 +661,10 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
                 max_pinned=self.kv_pin_max, max_period=self.rope.max_period,
                 device=device, dtype=dtype,
             )
+            if batch_size > 1:
+                row_padding = torch.zeros(
+                    (batch_size, 1, 1, 1), device=device, dtype=torch.long
+                )
         else:
             kv_cache = RingKVCache(
                 batch_size, self.num_heads, dim_per_head, capacity, device, dtype
@@ -644,6 +673,7 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
             kv_cache,
             offset=torch.zeros(1, device=device, dtype=torch.long),
             offset_cpu=0,
+            row_padding=row_padding,
         )
 
     def _complete_kv(self, k, v) -> KVCacheResult:
@@ -688,6 +718,12 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
             attn_bias = (pos_k >= 0) & (delta >= 0)
             if self.context is not None:
                 attn_bias = attn_bias & (delta < self.context)
+            if state is not None and state.row_padding is not None:
+                # The padding is pinned, so it always stays in the first slots. Padding frames
+                # may see each other: a fully masked query would write NaNs to the cache.
+                slots = torch.arange(k.shape[2], device=q.device, dtype=torch.long)
+                visible = (slots >= state.row_padding) | (pos_q < state.row_padding)
+                attn_bias = attn_bias & visible
         else:
             attn_bias = None
         x = F.scaled_dot_product_attention(q, k, v, attn_bias, dropout_p=0.0)

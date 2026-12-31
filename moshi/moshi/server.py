@@ -26,6 +26,7 @@
 
 import argparse
 import asyncio
+import gc
 from dataclasses import dataclass
 import random
 import os
@@ -45,6 +46,7 @@ import sphn
 import torch
 import random
 
+from . import duet
 from .client_utils import make_log, colorize
 from .models import loaders, MimiModel, LMModel, LMGen
 from .utils.connection import create_ssl_context, get_lan_ip
@@ -118,14 +120,48 @@ class ServerState:
         )
         
         self.lock = asyncio.Lock()
+        self.batch_size = 1
         self.mimi.streaming_forever(1)
         self.other_mimi.streaming_forever(1)
         self.lm_gen.streaming_forever(1)
-    
-    def warmup(self):
+
+    def set_batch_size(self, batch_size: int):
+        """Switch between one agent talking to a user and two agents talking to each other.
+
+        The previous buffers are freed first, so the two modes never use memory together.
+        Call with `lock` held.
+        """
+        if batch_size == self.batch_size:
+            return
+        logger.info(f"switching to {batch_size} agent(s)")
+        error = None
+        try:
+            self._restart_streaming(batch_size)
+        except torch.cuda.OutOfMemoryError as err:
+            error = str(err)
+        if error is not None:
+            # Outside of the except block, where the traceback would keep the buffers alive.
+            self._restart_streaming(self.batch_size)
+            raise torch.cuda.OutOfMemoryError(error)
+        self.batch_size = batch_size
+
+    def encode_system_prompt(self, text: str) -> list[int]:
+        return self.text_tokenizer.encode(wrap_with_system_tags(text))
+
+    def _restart_streaming(self, batch_size: int):
+        for module in (self.mimi, self.lm_gen):
+            module._stop_streaming()
+        gc.collect()
+        if self.device.type == 'cuda':
+            torch.cuda.empty_cache()
+        for module in (self.mimi, self.lm_gen):
+            module.streaming_forever(batch_size)
+        self.warmup(batch_size)
+
+    def warmup(self, batch_size: int = 1):
         # More warmup iterations for CUDA graphs to stabilize
         for _ in range(8):
-            chunk = torch.zeros(1, 1, self.frame_size, dtype=torch.float32, device=self.device)
+            chunk = torch.zeros(batch_size, 1, self.frame_size, dtype=torch.float32, device=self.device)
             codes = self.mimi.encode(chunk)
             for c in range(codes.shape[-1]):
                 tokens = self.lm_gen.step(codes[:, :, c: c + 1])
@@ -264,6 +300,7 @@ class ServerState:
             if seed is not None and seed != -1:
                 seed_all(seed)
 
+            self.set_batch_size(1)
             opus_writer = sphn.OpusStreamWriter(self.mimi.sample_rate)
             opus_reader = sphn.OpusStreamReader(self.mimi.sample_rate)
             self.mimi.reset_streaming()
@@ -545,6 +582,7 @@ def main():
     state.warmup()
     app = web.Application()
     app.router.add_get("/api/chat", state.handle_chat)
+    duet.add_routes(app, state)
     if static_path is not None:
         async def handle_root(_):
             return web.FileResponse(os.path.join(static_path, "index.html"))
@@ -578,6 +616,7 @@ def main():
         .header h1 { color: #1c1a17; font-size: 2.4em; margin-bottom: 6px; font-family: 'Fraunces', serif; letter-spacing: 0.03em; }
         .header .brand-tagline { color: #3a3329; font-size: 0.95em; }
         .header .brand-subtag { color: #9a7a3a; font-size: 0.75em; text-transform: uppercase; letter-spacing: 0.2em; margin-top: 6px; }
+        .header .duet-link { display: inline-block; margin-top: 12px; color: #2f5d50; font-weight: 600; }
         .main { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 26px 20px; }
         .chat-container { width: 100%; max-width: 700px; }
 
@@ -687,6 +726,7 @@ def main():
         <h1>PersonaPlex</h1>
         <div class="brand-tagline">Simplified &amp; one-click install by SurAiverse</div>
         <div class="brand-subtag">Based on NVIDIA PersonaPlex 7B</div>
+        <a class="duet-link" href="duet">Listen to two agents talk to each other</a>
     </div>
     
     <div class="main">

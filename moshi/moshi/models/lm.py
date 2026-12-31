@@ -50,6 +50,7 @@ from ..modules.transformer import (
     create_norm_fn,
     enable_kv_prefix_pinning,
     pin_kv_prefix,
+    set_kv_row_padding,
 )
 
 logger = logging.getLogger(__name__)
@@ -1312,6 +1313,73 @@ class LMGen(StreamingModule[_LMGenState]):
             raise RuntimeError(f"Prefill wrote {frames} KV frames, expected {len(embeddings)}.")
         print(f'Prefilled {frames} system prompt frames in one pass.')
         return frames
+
+    @torch.no_grad()
+    def prefill_system_prompts_batch(
+        self, prompts: List[Tuple[torch.Tensor, torch.Tensor, List[int]]]
+    ) -> None:
+        """Give each row of the batch its own system prompt, then pin them all.
+
+        Args:
+            prompts: one (voice embeddings, voice cache, text tokens) per row. The first two come
+                from a stored voice prompt (.pt).
+        """
+        state = self._streaming_state
+        if state is None or state.cache.shape[0] != len(prompts) or len(prompts) < 2:
+            raise RuntimeError("Streaming must be started with one row per prompt (at least 2).")
+        if not self.pin_system_prompt:
+            raise RuntimeError("Batched system prompts require pin_system_prompt=True.")
+        if state.offset != 0 or self._kv_frames() != 0:
+            raise RuntimeError("System prompt prefill requires a freshly reset stream.")
+        device = self.lm_model.device
+
+        # Run the token bookkeeping of each prompt on its own, as a batch of one.
+        saved = (self.voice_prompt_embeddings, self.voice_prompt_cache, self.text_prompt_tokens)
+        self._prefill_all_forced = torch.ones((), dtype=torch.bool, device=device)
+        rows = []
+        try:
+            for voice_embeddings, voice_cache, text_tokens in prompts:
+                self._streaming_state = self._init_streaming_state(1)
+                self.voice_prompt_embeddings = voice_embeddings.to(device)
+                self.voice_prompt_cache = voice_cache.to(device)
+                self.text_prompt_tokens = text_tokens
+                embeddings = torch.cat(self._collect_system_prompt_embeddings(None), dim=1)
+                rows.append((embeddings, self._streaming_state))
+        finally:
+            self._streaming_state = state
+            self.voice_prompt_embeddings, self.voice_prompt_cache, self.text_prompt_tokens = saved
+        if not bool(self._prefill_all_forced.item()):
+            raise RuntimeError("A system prompt frame left a stream unforced.")
+
+        frames = max(embeddings.shape[1] for embeddings, _ in rows)
+        if frames > self.max_pinned_frames:
+            raise ValueError(
+                f"System prompt is {frames} frames, at most {self.max_pinned_frames} fit."
+            )
+
+        # Left-pad the shorter prompts so that every row ends on the same frame.
+        padding = [frames - embeddings.shape[1] for embeddings, _ in rows]
+        x = torch.cat([
+            torch.nn.functional.pad(embeddings, (0, 0, pad, 0))
+            for (embeddings, _), pad in zip(rows, padding)
+        ])
+        for b, ((_, row), pad) in enumerate(zip(rows, padding)):
+            # The delay buffer is indexed by offset modulo its length.
+            state.cache[b] = row.cache[0].roll(pad, dims=-1)
+            state.provided[b] = row.provided[0].roll(pad, dims=-1)
+        state.offset = frames + 1
+        set_kv_row_padding(self.lm_model.transformer, torch.tensor(padding, device=device))
+        chunk = self.prefill_chunk_size if self.prefill_chunk_size > 0 else frames
+        for start in range(0, frames, chunk):
+            self.lm_model.transformer(x[:, start:start + chunk])
+        self._finish_system_prompts(frames)
+
+    def force_text_token(self, row: int, token: int) -> None:
+        """Make `row` output this text token at the next `step`, instead of sampling it."""
+        state = self._streaming_state
+        position = (state.offset + self.lm_model.delays[0]) % state.cache.shape[2]
+        state.cache[row, 0, position] = token
+        state.provided[row, 0, position] = True
 
     def depformer_step(
         self,

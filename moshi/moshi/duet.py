@@ -1,0 +1,260 @@
+"""Two PersonaPlex agents talking to each other, streamed to one listener.
+
+Both agents run as two rows of one batch, so they share a single copy of the model weights.
+Every frame, each agent hears what the other one said in the previous frame. The browser
+only listens: it gets the two voices as separate tracks, plus their text.
+
+WebSocket protocol of /api/duet:
+  client -> server, JSON:
+    {"agents": [{"name", "voice", "prompt"}, {...}], "opening": str, "first": 0 | 1}   (once)
+    {"type": "pause"} | {"type": "resume"} | {"type": "say", "agent": 0 | 1, "text": str}
+  server -> client:
+    JSON {"type": "status" | "live" | "text" | "speed" | "error", ...}
+    binary: one frame of agent 0 then one frame of agent 1, 16-bit PCM, 24 kHz mono each
+"""
+import asyncio
+from collections import deque
+import json
+from pathlib import Path
+import time
+
+import aiohttp
+from aiohttp import web
+import torch
+
+from .utils.logging import setup_logger
+
+logger = setup_logger(__name__)
+
+PAD = 3  # text token while no word starts
+WORD_START = 0  # text token right before a word
+FRAME_SECONDS = 0.08
+# How far ahead of real time to generate, to absorb network and GPU hiccups.
+LEAD_SECONDS = 0.5
+MAX_PROMPT_CHARS = 1000
+MAX_LINE_CHARS = 300
+
+
+class DuetError(Exception):
+    """A problem to show to the user as is."""
+
+
+def list_voices(voice_prompt_dir: str | None) -> list[str]:
+    if voice_prompt_dir is None:
+        return []
+    return sorted(path.name for path in Path(voice_prompt_dir).glob("*.pt"))
+
+
+def script_line(tokenizer, line: str) -> list[int]:
+    """Text tokens, one per frame, that make an agent say `line` at a natural pace."""
+    frames: list[int] = []
+    for word in line.split():
+        tokens = tokenizer.encode(word)
+        frames += [WORD_START, *tokens]
+        # About 14 characters per second, and a short breath after punctuation.
+        length = round(0.9 * len(word)) + (4 if word[-1] in ".,;:!?" else 0)
+        frames += [PAD] * max(1, length - len(tokens) - 1)
+    return frames
+
+
+def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int]:
+    try:
+        agents = []
+        for number, agent in enumerate(setup["agents"], start=1):
+            name = str(agent.get("name") or f"Agent {number}").strip()[:40]
+            prompt = str(agent.get("prompt") or "").strip()
+            if len(prompt) > MAX_PROMPT_CHARS:
+                raise DuetError(f"{name}'s prompt is longer than {MAX_PROMPT_CHARS} characters.")
+            if agent.get("voice") not in voices:
+                raise DuetError(f"{name}'s voice was not found on the server.")
+            if name.lower() not in prompt.lower():
+                prompt = f"{prompt} Your name is {name}.".strip()
+            agents.append({"name": name, "prompt": prompt, "voice": agent["voice"]})
+        if len(agents) != 2:
+            raise DuetError("Exactly two agents are needed.")
+        first = 1 if setup.get("first") == 1 else 0
+        opening = str(setup.get("opening") or "").strip()[:MAX_LINE_CHARS]
+        return agents, opening, first
+    except (KeyError, TypeError, AttributeError) as err:
+        raise DuetError("The page sent an invalid setup. Reload it and try again.") from err
+
+
+class Duet:
+    """The conversation loop. `state` is the ServerState, already switched to two rows."""
+
+    def __init__(self, state, agents: list[dict], opening: str, first: int):
+        self.state = state
+        self.agents = agents
+        # Text tokens each agent is made to say. Empty means it speaks freely.
+        self.scripts: list[deque[int]] = [deque(), deque()]
+        if opening:
+            line = script_line(state.text_tokenizer, opening)
+            self.scripts[first].extend(line)
+            self.scripts[1 - first].extend([PAD] * len(line))  # let the first one finish
+        self.heard = torch.zeros(2, 1, state.frame_size, device=state.device)
+
+    def say(self, agent: int, line: str) -> None:
+        self.scripts[agent].extend(script_line(self.state.text_tokenizer, line))
+
+    @torch.no_grad()
+    def prefill(self) -> None:
+        state = self.state
+        state.mimi.reset_streaming()
+        state.lm_gen.reset_streaming()
+        prompts = []
+        for agent in self.agents:
+            voice = torch.load(
+                Path(state.voice_prompt_dir) / agent["voice"], map_location=state.device,
+                weights_only=True,
+            )
+            tokens = state.encode_system_prompt(agent["prompt"])
+            prompts.append((voice["embeddings"], voice["cache"], tokens))
+        try:
+            state.lm_gen.prefill_system_prompts_batch(prompts)
+        except ValueError as err:
+            raise DuetError("One of the prompts is too long. Please shorten it.") from err
+
+    @torch.no_grad()
+    def step(self) -> tuple[bytes, list[str]] | None:
+        """Generate 80 ms of conversation: PCM for both agents, and what each one wrote."""
+        state = self.state
+        codes = state.mimi.encode(self.heard)
+        for row, script in enumerate(self.scripts):
+            if script:
+                state.lm_gen.force_text_token(row, script.popleft())
+        tokens = state.lm_gen.step(codes)
+        if tokens is None:
+            return None
+        pcm = state.mimi.decode(tokens[:, 1:9])
+        self.heard = pcm.flip(0)
+        samples = (pcm[:, 0].float().clamp(-1, 1) * 32767).to(torch.int16).cpu().numpy()
+        texts = []
+        for token in tokens[:, 0, 0].tolist():
+            piece = "" if token in (PAD, WORD_START) else state.text_tokenizer.id_to_piece(token)
+            texts.append(piece.replace("▁", " "))
+        return samples.tobytes(), texts
+
+
+async def handle_duet(state, request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    try:
+        try:
+            setup = await ws.receive_json(timeout=30)
+        except (TypeError, ValueError, asyncio.TimeoutError):
+            return ws
+        agents, opening, first = parse_setup(setup, list_voices(state.voice_prompt_dir))
+        if not state.lm_gen.pin_system_prompt:
+            raise DuetError("Two-agent chat needs the server to run with --pin-system-prompt.")
+        if state.lock.locked():
+            raise DuetError("Another conversation is running on this pod. End it first.")
+        async with state.lock:
+            await _run(state, ws, agents, opening, first)
+    except DuetError as err:
+        if not ws.closed:
+            await ws.send_json({"type": "error", "message": str(err)})
+    except (ConnectionError, aiohttp.ClientConnectionError):
+        pass  # the listener left
+    except Exception:
+        logger.exception("two-agent chat failed")
+        if not ws.closed:
+            await ws.send_json({
+                "type": "error",
+                "message": "The conversation stopped because of a server error. "
+                           "The pod's Logs tab has the details.",
+            })
+    finally:
+        await ws.close()
+    logger.info("two-agent chat ended")
+    return ws
+
+
+async def _run(state, ws, agents, opening, first) -> None:
+    await ws.send_json({"type": "status", "message": "Getting both agents ready. "
+                        "The first time takes a little longer."})
+    await asyncio.sleep(0.05)  # let the message go out, the next steps block the event loop
+    try:
+        state.set_batch_size(2)
+        duet = Duet(state, agents, opening, first)
+        duet.prefill()
+    except torch.cuda.OutOfMemoryError as err:
+        raise DuetError("This GPU doesn't have enough memory for two agents. "
+                        "Use one with at least 24 GB.") from err
+
+    playing = asyncio.Event()
+    playing.set()
+    closed = False
+
+    async def listen() -> None:
+        nonlocal closed
+        try:
+            async for message in ws:
+                if message.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                try:
+                    command = json.loads(message.data)
+                    kind = command["type"]
+                    if kind == "pause":
+                        playing.clear()
+                    elif kind == "resume":
+                        playing.set()
+                    elif kind == "say":
+                        duet.say(1 if command["agent"] == 1 else 0,
+                                 str(command["text"])[:MAX_LINE_CHARS])
+                except (KeyError, TypeError, ValueError):
+                    logger.warning("ignored an invalid command from the page")
+        finally:
+            closed = True
+            playing.set()
+
+    listener = asyncio.create_task(listen())
+    try:
+        logger.info(f"two-agent chat started: {agents[0]['name']} and {agents[1]['name']}")
+        await ws.send_json({"type": "live"})
+        due = time.monotonic() - LEAD_SECONDS
+        frame, busy = 0, 0.0
+        while not closed:
+            if not playing.is_set():
+                await playing.wait()
+                due = time.monotonic() - LEAD_SECONDS
+                continue
+            started = time.monotonic()
+            result = duet.step()
+            busy += time.monotonic() - started
+            frame += 1
+            if result is not None and not closed:
+                pcm, texts = result
+                await ws.send_bytes(pcm)
+                for agent, text in enumerate(texts):
+                    if text:
+                        await ws.send_json(
+                            {"type": "text", "agent": agent, "text": text, "frame": frame})
+            if frame % 25 == 0:
+                # Above 1, the GPU is too slow to keep up with real time.
+                await ws.send_json(
+                    {"type": "speed", "load": round(busy / 25 / FRAME_SECONDS, 2)})
+                busy = 0.0
+            due += FRAME_SECONDS
+            now = time.monotonic()
+            due = max(due, now - LEAD_SECONDS)  # don't sprint to make up for a long stall
+            await asyncio.sleep(max(0.0, due - now))
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
+def add_routes(app: web.Application, state) -> None:
+    page = Path(__file__).with_name("duet.html")
+
+    async def handle_page(_):
+        return web.FileResponse(page, headers={"Cache-Control": "no-cache"})
+
+    async def handle_voices(_):
+        return web.json_response(list_voices(state.voice_prompt_dir))
+
+    async def handle_socket(request):
+        return await handle_duet(state, request)
+
+    app.router.add_get("/duet", handle_page)
+    app.router.add_get("/api/voices", handle_voices)
+    app.router.add_get("/api/duet", handle_socket)
