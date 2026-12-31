@@ -17,7 +17,7 @@ def test_long_turn_ends_at_a_sentence_then_comes_back():
     assert keeper.held is None  # over the limit, but in the middle of a sentence
     keeper.update([".", ""], BOTH)
     assert keeper.held == 0 and not keeper.silent(0)
-    talk(keeper, 30, b=" yes")
+    talk(keeper, 30, b=" yes")  # ten words
     assert keeper.silent(0) and not keeper.silent(1)
     talk(keeper, keeper.PAUSE + 1)
     assert keeper.held is None
@@ -35,6 +35,28 @@ def test_other_one_stays_quiet():
     keeper.update(["!", ""], BOTH)
     talk(keeper, keeper.GIVE_UP + 1)
     assert keeper.held is None
+
+
+def test_a_yeah_is_not_enough():
+    keeper = TurnKeeper(10)
+    talk(keeper, 130, a=" word")
+    keeper.update(["!", ""], BOTH)
+    keeper.update(["", " Yeah"], BOTH)
+    talk(keeper, keeper.PAUSE + 5)
+    assert keeper.held == 0
+
+
+def test_nudges():
+    keeper = TurnKeeper(10)
+    talk(keeper, 130, a=" word")
+    keeper.update(["!", ""], BOTH)
+    nudges = [keeper.update(["", ""], BOTH) for _ in range(keeper.GIVE_UP - 1)]
+    assert nudges.count(1) == 1 and nudges.index(1) == keeper.NUDGE - 1
+    # Both silent: the one who did not speak last goes first, then not again for a while.
+    keeper = TurnKeeper(0)
+    talk(keeper, 1, b=" bye.")
+    nudges = [keeper.update(["", ""], BOTH) for _ in range(keeper.SILENCE + 10)]
+    assert [n for n in nudges if n is not None] == [0]
 
 
 def test_the_floor_passes_back_when_the_other_one_talks_too_long():

@@ -90,7 +90,7 @@ button.stop { border-color: #9a3b3b; color: #9a3b3b; }
         <option value="10">10 seconds</option><option value="20">20 seconds</option>
         <option value="40">40 seconds</option><option value="0">No limit</option>
       </select>
-      <p class="hint">After this long, an agent finishes its sentence and lets the other one speak.</p>
+      <p class="hint">After this long, an agent finishes its sentence and lets the other one speak. Short turns keep them from repeating themselves.</p>
     </div>
     <div class="row actions"><button class="main" id="start">Start conversation</button></div>
   </form>
@@ -166,7 +166,7 @@ function fill(setup) {
   });
   $('opening').value = setup.opening;
   $('first').value = setup.first || 0;
-  $('limit').value = setup.turn_limit ?? 20;
+  $('limit').value = setup.turn_limit ?? 10;
   showNames();
 }
 function read() {

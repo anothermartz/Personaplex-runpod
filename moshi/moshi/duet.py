@@ -39,6 +39,11 @@ LEAD_SECONDS = 0.5
 # Pace of the lines an agent is made to say.
 FRAMES_PER_CHAR = 0.9
 FRAMES_PER_BREAK = 4
+# A bit more random than one agent talking to a person (0.7): two agents easily end up in a loop.
+TEXT_TEMPERATURE = 0.9
+# What an agent is made to begin with when nobody takes the floor.
+NUDGES = ["Okay, but", "You know what?", "Let me tell you", "Well, I think"]
+MAX_LINE_WAIT = 75  # frames a line waits for the agent to finish its sentence, 6 seconds
 MAX_PROMPT_CHARS = 1000
 MAX_LINE_CHARS = 300
 
@@ -70,13 +75,17 @@ class TurnKeeper:
 
     Works on the text, frame by frame. An agent that goes over the limit is held at the end of
     its sentence, or a little later wherever a word ends. It may speak again once the other has
-    said something and paused, when the other goes over the limit too, or when nobody talks.
+    said a few words and paused, when the other goes over the limit too, or when nobody talks.
+    It also tells who to nudge when the other doesn't take the floor, or when both are silent.
     """
 
     PAUSE = 13  # frames without a word that end a turn, about 1 second
     OVERTIME = 100  # longest wait for the end of a sentence, 8 seconds
     FADE = 8  # frames for the voice to finish the last word before it is silenced
-    GIVE_UP = 50  # frames to wait for the other one to say something, 4 seconds
+    MIN_WORDS = 4  # words the other one has to say, so that a "Yeah" is not enough
+    NUDGE = 16  # frames before the other one is nudged to take the floor
+    GIVE_UP = 90  # frames to wait for the other one, 7 seconds
+    SILENCE = 50  # frames without a word from anyone before a nudge, 4 seconds
 
     def __init__(self, limit_seconds: float):
         self.limit = round(limit_seconds / FRAME_SECONDS)
@@ -85,10 +94,18 @@ class TurnKeeper:
         self.last_word = [0, 0]
         self.held: int | None = None
         self.held_since = 0
-        self.other_spoke = False
+        self.other_words = 0
+        self.nudged = False
+        self.last_nudge = 0
 
-    def update(self, pieces: list[str], running: list[bool]) -> None:
-        """Take the raw text pieces of one frame, empty where an agent wrote nothing."""
+    def talking(self, agent: int) -> bool:
+        return self.began[agent] is not None
+
+    def update(self, pieces: list[str], running: list[bool]) -> int | None:
+        """Take the text of one frame, empty where an agent wrote nothing.
+
+        Returns the agent to nudge, if any.
+        """
         self.frame += 1
         for agent, piece in enumerate(pieces):
             if piece:
@@ -97,25 +114,35 @@ class TurnKeeper:
                 self.last_word[agent] = self.frame
             elif self.frame - self.last_word[agent] >= self.PAUSE:
                 self.began[agent] = None
-        if not self.limit or not all(running):
+        if not all(running):
             self.held = None
-            return
+            return None
+        nudge = None
         if self.held is not None:
             other = 1 - self.held
             waited = self.frame - self.held_since
-            if self.began[other] is not None:
-                self.other_spoke = self.other_spoke or bool(pieces[other])
-            elif self.other_spoke or waited >= self.GIVE_UP:
-                self.held = None
+            self.other_words += pieces[other].startswith(" ")
+            if not self.talking(other):
+                if self.other_words >= self.MIN_WORDS or waited >= self.GIVE_UP:
+                    self.held = None
+                elif waited >= self.NUDGE and not self.nudged:
+                    self.nudged = True
+                    nudge = other
+        elif self.frame - max(*self.last_word, self.last_nudge) >= self.SILENCE:
+            nudge = 0 if self.last_word[1] > self.last_word[0] else 1
+        if nudge is not None:
+            self.last_nudge = self.frame
         for agent, piece in enumerate(pieces):
-            if agent == self.held or self.began[agent] is None:
+            if not self.limit or agent == self.held or not self.talking(agent):
                 continue
             over = self.frame - self.began[agent] - self.limit
             if over >= 0 and (piece.endswith((".", "?", "!")) or
                               (over >= self.OVERTIME and not piece)):
-                self.held, self.held_since, self.other_spoke = agent, self.frame, False
+                self.held, self.held_since = agent, self.frame
+                self.other_words, self.nudged = 0, False
                 self.began[agent] = None
                 break
+        return nudge
 
     def silent(self, agent: int) -> bool:
         return agent == self.held and self.frame - self.held_since >= self.FADE
@@ -141,7 +168,7 @@ def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int, float]:
             raise DuetError("Exactly two agents are needed.")
         first = 1 if setup.get("first") == 1 else 0
         opening = str(setup.get("opening") or "").strip()[:MAX_LINE_CHARS]
-        turn_limit = min(max(float(setup.get("turn_limit", 20)), 0.0), 600.0)
+        turn_limit = min(max(float(setup.get("turn_limit", 10)), 0.0), 600.0)
         return agents, opening, first, turn_limit
     except (KeyError, TypeError, ValueError, AttributeError) as err:
         raise DuetError("The page sent an invalid setup. Reload it and try again.") from err
@@ -158,6 +185,10 @@ class Duet:
         self.turns = TurnKeeper(turn_limit)
         # Text tokens each agent is made to say. Empty means it speaks freely.
         self.scripts: list[deque[int]] = [deque(), deque()]
+        # Lines to say once the agent has finished its sentence, and for how long they waited.
+        self.lines: list[deque[str]] = [deque(), deque()]
+        self.waited = [0, 0]
+        self.nudges = 0
         if opening:
             line = script_line(state.text_tokenizer, opening)
             self.scripts[first].extend(line)
@@ -167,12 +198,31 @@ class Duet:
     def say(self, agent: int, line: str) -> None:
         if not self.running[agent]:
             raise DuetError(f"{self.agents[agent]['name']} is stopped. Start them first.")
-        self.scripts[agent].extend(script_line(self.state.text_tokenizer, line))
+        self.lines[agent].append(line)
+
+    def start_lines(self, texts: list[str]) -> None:
+        """Begin the lines that were asked for. Said in the middle of a sentence, they garble."""
+        for agent, lines in enumerate(self.lines):
+            if not lines or self.scripts[agent]:
+                continue
+            self.waited[agent] += 1
+            if (not self.turns.talking(agent) or texts[agent].endswith((".", "?", "!"))
+                    or self.waited[agent] > MAX_LINE_WAIT):
+                self.waited[agent] = 0
+                self.scripts[agent].extend(
+                    script_line(self.state.text_tokenizer, lines.popleft()))
+
+    def nudge(self, agent: int) -> None:
+        if not any(self.scripts) and not any(self.lines):
+            words = NUDGES[self.nudges % len(NUDGES)]
+            self.nudges += 1
+            self.scripts[agent].extend(script_line(self.state.text_tokenizer, words))
 
     def stop(self, agent: int) -> None:
         """Take an agent out: it says and hears nothing, but keeps its memory."""
         self.running[agent] = False
         self.scripts[agent].clear()
+        self.lines[agent].clear()
 
     def start(self, agent: int, setup: dict, remember: bool) -> None:
         """Bring an agent back, or give it a new prompt or voice, without disturbing the other."""
@@ -180,6 +230,7 @@ class Duet:
             self.load(agent, setup, remember)
             self.agents[agent] = setup
             self.scripts[agent].clear()
+            self.lines[agent].clear()
         self.running[agent] = True
 
     @torch.no_grad()
@@ -234,8 +285,11 @@ class Duet:
             piece = "" if silent else state.text_tokenizer.id_to_piece(token)
             texts.append(piece.replace("▁", " "))
         # A line it was asked to say is never cut off.
-        self.turns.update(
+        nudge = self.turns.update(
             ["" if self.scripts[row] else texts[row] for row in range(2)], self.running)
+        self.start_lines(texts)
+        if nudge is not None:
+            self.nudge(nudge)
         return samples.tobytes(), texts
 
 
@@ -281,6 +335,7 @@ async def _run(state, ws, agents, opening, first, turn_limit) -> None:
         state.set_batch_size(2)
         duet = Duet(state, agents, opening, first, turn_limit)
         duet.prefill()
+        solo_temperature = state.lm_gen.temp_text
     except torch.cuda.OutOfMemoryError as err:
         raise DuetError("This GPU doesn't have enough memory for two agents. "
                         "Use one with at least 24 GB.") from err
@@ -326,6 +381,7 @@ async def _run(state, ws, agents, opening, first, turn_limit) -> None:
             changed.set()
 
     listener = asyncio.create_task(listen())
+    state.lm_gen.temp_text = TEXT_TEMPERATURE
     try:
         logger.info(f"two-agent chat started: {agents[0]['name']} and {agents[1]['name']}")
         await ws.send_json({"type": "live"})
@@ -358,6 +414,7 @@ async def _run(state, ws, agents, opening, first, turn_limit) -> None:
             due = max(due, now - LEAD_SECONDS)  # don't sprint to make up for a long stall
             await asyncio.sleep(max(0.0, due - now))
     finally:
+        state.lm_gen.temp_text = solo_temperature
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)
 
