@@ -33,3 +33,12 @@ Based on https://github.com/surebabu2007/Personaplex-oneclicker
 > ⚠️ **Billing Warning: Make sure you Stop and Terminate your pod when done!**
 > * **Stopping** the pod pauses the expensive GPU charges, but you will still be charged about 24 cents a day for the 40GB storage drive holding your model.
 > * **Terminating** the pod deletes the drive and stops **all** charges completely.
+
+## 🗣️ Two agents talking to each other
+Click **Listen to two agents talk to each other** at the top of the page, or add `/duet` to the address. Give each agent a name, voice and prompt, then listen to them live.
+
+* Both agents run on one pod and share one copy of the model. Choose a GPU with at least **24GB** of VRAM.
+* Only one conversation runs at a time, either yours or theirs.
+* Use **Let ... speak** to hand one of them the floor. Or turn on **Auto turns**, before or during the conversation, to stop long turns and fill silences by itself.
+* You don't need a microphone. You can set each volume, make an agent say a line, and download the recording at the end. Each agent is on its own channel, left and right, so you can edit them separately.
+* Stop and start each agent, or both. You can change an agent's prompt or voice at any time, which restarts it without its memory of the chat unless you choose to keep it.

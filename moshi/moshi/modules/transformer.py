@@ -263,6 +263,60 @@ def pin_kv_prefix(model: nn.Module, n: int) -> int:
     return count
 
 
+@torch.no_grad()
+def start_kv_rows(model: nn.Module, reserved: int) -> None:
+    """Set up freshly reset pinned caches with more than one row, for `write_kv_row_prefix`.
+
+    The first `reserved` slots are kept for the prefix of each row, and the stream starts right
+    after them.
+    """
+    for module in model.modules():
+        if isinstance(module, StreamingMultiheadAttention):
+            state = module._streaming_state
+            state.kv_cache.pinned_n.fill_(reserved)
+            state.kv_cache.end_offset.fill_(reserved)
+            state.offset.fill_(reserved)
+
+
+@torch.no_grad()
+def write_kv_row_prefix(
+    model: "StreamingTransformer", row: int, prefix: torch.Tensor, keep_history: bool = False
+) -> None:
+    """Give one row of the batch a new prefix. The other rows don't notice.
+
+    `prefix` holds the transformer inputs, [1, T, D]. Afterwards the row behaves as if its
+    stream had only ever contained the prefix, immediately followed by the next frame: RoPE
+    depends on relative distances only, and everything the row cached before is hidden.
+    With `keep_history`, only the prefix is replaced and the frames after it stay.
+    """
+    modules = [module for module in model.modules() if isinstance(module, StreamingModule)]
+    states = [module._streaming_state for module in modules]
+    length = prefix.shape[1]
+    try:
+        # Run the prefix alone, in caches just larger than it.
+        for module, state in zip(modules, states):
+            if isinstance(module, StreamingMultiheadAttention):
+                keys = state.kv_cache.cache
+                _, _, heads, _, dim = keys.shape
+                module._streaming_state = _MHAState(
+                    RingKVCache(1, heads, dim, length + 1, keys.device, keys.dtype),
+                    offset=torch.zeros_like(state.offset),
+                    offset_cpu=0,
+                )
+            else:
+                module._streaming_state = module._init_streaming_state(1)
+        with no_compile():  # a new length each time, not worth compiling
+            model(prefix)
+        written = [module._streaming_state for module in modules]
+    finally:
+        for module, state in zip(modules, states):
+            module._streaming_state = state
+    for state, new in zip(states, written):
+        if isinstance(state, _MHAState):
+            state.kv_cache.write_row_prefix(
+                row, new.kv_cache.cache[:, 0, :, :length], keep_history)
+
+
 class KVCacheResult(tp.NamedTuple):
     keys: torch.Tensor
     values: torch.Tensor
@@ -363,7 +417,7 @@ def _rotate_rope_keys(x: torch.Tensor, shift: torch.Tensor, max_period: float) -
 
     Args:
         x: tensor of shape [B, H, T, D].
-        shift: long tensor with one element. It may live on the device, so this function can be
+        shift: long tensor with one element, or [B, 1, 1, 1] for one shift per row. It may live on the device, so this function can be
             captured in a CUDA graph with a shift that changes at every replay.
         max_period: the `max_period` of the RotaryEmbedding that encoded `x`.
     """
@@ -428,6 +482,10 @@ class PinnedRingKVCache:
     because shapes must stay static for the graph. Only `pin` synchronizes with the host, and it
     must be called outside graph capture.
 
+    With more than one row, each row can have its own prefix and be restarted at any time, see
+    `write_kv_row_prefix`. A prefix shorter than `n` fills the end of the pinned slots, and
+    `complete` then returns one line of positions per row.
+
     Args:
         batch_size, num_heads, dim_per_head, capacity, device, dtype: as for `RingKVCache`.
         max_pinned (int): largest prefix that can be pinned; must be smaller than `capacity`.
@@ -467,10 +525,35 @@ class PinnedRingKVCache:
         )
         self._slots = torch.arange(capacity, device=device, dtype=torch.long)
         self._pin_slots = torch.arange(max_pinned, device=device, dtype=torch.long)
+        # Per row, [B, 1]: unused slots before its prefix, and the frame it was last started at.
+        self.row_padding: tp.Optional[torch.Tensor] = None
+        self.row_start: tp.Optional[torch.Tensor] = None
+        if batch_size > 1:
+            self.row_padding = torch.zeros((batch_size, 1), device=device, dtype=torch.long)
+            self.row_start = torch.zeros((batch_size, 1), device=device, dtype=torch.long)
 
     def reset(self):
         self.end_offset.zero_()
         self.pinned_n.zero_()
+        if self.row_start is not None:
+            self.row_padding.zero_()
+            self.row_start.zero_()
+
+    @torch.no_grad()
+    def write_row_prefix(self, row: int, prefix: torch.Tensor, keep_history: bool) -> None:
+        """Pin `prefix` for `row`: keys and values, [2, H, T, D], encoded from position 0."""
+        n = int(self.pinned_n.item())
+        padding = n - prefix.shape[2]
+        if padding < 0:
+            raise ValueError(f"A prefix of {prefix.shape[2]} frames doesn't fit in {n}.")
+        shift = torch.full_like(self.pinned_n, padding)
+        keys = _rotate_rope_keys(prefix[:1], shift, self.max_period)[0]
+        self.pinned_keys[row, :, padding:n] = keys
+        self.cache[0, row, :, padding:n] = keys
+        self.cache[1, row, :, padding:n] = prefix[1]
+        self.row_padding[row] = padding
+        if not keep_history:
+            self.row_start[row] = self.end_offset
 
     @torch.no_grad()
     def pin(self, n: int) -> None:
@@ -514,9 +597,14 @@ class PinnedRingKVCache:
 
         # Re-encode the pinned prefix right before the oldest ring entry (no-op when n == 0).
         shift = torch.clamp(end - self.capacity, min=0)
+        if self.row_start is not None:
+            # Until the ring only holds frames from after the row's start, keep the prefix right
+            # before that start.
+            shift = torch.maximum(shift, self.row_start - n)
         head = self.cache[0, :, :, : self.max_pinned]
         head.copy_(_reencode_pinned_prefix(
-            self.pinned_keys, head, n, shift, self._pin_slots, self.max_period))
+            self.pinned_keys, head, n, shift if self.row_start is None else shift.view(-1, 1, 1, 1),
+            self._pin_slots, self.max_period))
 
         # Positions exactly as RingKVCache computes them (used while nothing is pinned).
         all_slots = self._slots
@@ -535,6 +623,11 @@ class PinnedRingKVCache:
         pinned_pos = torch.where(all_slots < n, all_slots + shift, ring_pos)
 
         positions = torch.where(n > 0, pinned_pos, legacy)
+        if self.row_start is not None:
+            hidden = torch.where(
+                all_slots < n, all_slots < self.row_padding, positions < self.row_start
+            )
+            positions = positions.masked_fill(hidden, -1)
         return KVCacheResult(self.cache[0], self.cache[1], positions)
 
     def asdict(self):
@@ -680,7 +773,8 @@ class StreamingMultiheadAttention(StreamingModule[_MHAState]):
 
         k, v, pos_k = self._complete_kv(k, v)
         if self.causal:
-            pos_k = pos_k.view(1, -1)
+            # One line of positions for all rows, or one per row.
+            pos_k = pos_k.view(1, -1) if pos_k.dim() == 1 else pos_k[:, None, None]
             pos_q = offset + torch.arange(T, device=q.device, dtype=torch.long).view(
                 -1, 1
             )

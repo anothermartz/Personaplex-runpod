@@ -26,6 +26,9 @@ moshi-offline = "moshi.offline:main"
 [tool.setuptools.dynamic]
 version = {attr = "moshi.__version__"}
 
+[tool.setuptools.package-data]
+moshi = ["*.html"]
+
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"

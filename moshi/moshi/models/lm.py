@@ -50,6 +50,8 @@ from ..modules.transformer import (
     create_norm_fn,
     enable_kv_prefix_pinning,
     pin_kv_prefix,
+    start_kv_rows,
+    write_kv_row_prefix,
 )
 
 logger = logging.getLogger(__name__)
@@ -1312,6 +1314,74 @@ class LMGen(StreamingModule[_LMGenState]):
             raise RuntimeError(f"Prefill wrote {frames} KV frames, expected {len(embeddings)}.")
         print(f'Prefilled {frames} system prompt frames in one pass.')
         return frames
+
+    @torch.no_grad()
+    def start_rows(self) -> None:
+        """Begin a stream where each row has its own system prompt.
+
+        Follow with `restart_row` for every row. `max_pinned_frames` are set aside for the
+        prompt of each row, so that a later prompt can be longer than the first one.
+        """
+        state = self._streaming_state
+        if not self.pin_system_prompt or state is None or state.cache.shape[0] < 2:
+            raise RuntimeError("Needs pin_system_prompt=True and streaming with several rows.")
+        self.reset_streaming()
+        start_kv_rows(self.lm_model.transformer, self.max_pinned_frames)
+        state.offset = self.max_pinned_frames + 1
+        self.system_prompt_frames = self.max_pinned_frames
+
+    @torch.no_grad()
+    def restart_row(self, row: int, voice_embeddings: torch.Tensor, voice_cache: torch.Tensor,
+                    text_tokens: List[int], keep_history: bool = False) -> None:
+        """Make `row` forget everything and start from this system prompt, at any time.
+
+        With `keep_history`, it gets the new prompt but remembers the conversation.
+        The other rows are unaffected. The voice comes from a stored voice prompt (.pt).
+        """
+        state = self._streaming_state
+        device = self.lm_model.device
+        # Run the token bookkeeping of the prompt on its own, as a batch of one.
+        saved = (self.voice_prompt_embeddings, self.voice_prompt_cache, self.text_prompt_tokens)
+        self._prefill_all_forced = torch.ones((), dtype=torch.bool, device=device)
+        try:
+            self._streaming_state = alone = self._init_streaming_state(1)
+            self.voice_prompt_embeddings = voice_embeddings.to(device)
+            self.voice_prompt_cache = voice_cache.to(device)
+            self.text_prompt_tokens = text_tokens
+            embeddings = torch.cat(self._collect_system_prompt_embeddings(None), dim=1)
+        finally:
+            self._streaming_state = state
+            self.voice_prompt_embeddings, self.voice_prompt_cache, self.text_prompt_tokens = saved
+        if not bool(self._prefill_all_forced.item()):
+            raise RuntimeError("A system prompt frame left a stream unforced.")
+        if embeddings.shape[1] > self.max_pinned_frames:
+            raise ValueError(
+                f"System prompt is {embeddings.shape[1]} frames, "
+                f"at most {self.max_pinned_frames} fit."
+            )
+        write_kv_row_prefix(self.lm_model.transformer, row, embeddings, keep_history)
+        if keep_history:
+            return
+        # The delay buffer is indexed by offset modulo its length.
+        shift = state.offset - alone.offset
+        state.cache[row] = alone.cache[0].roll(shift, dims=-1)
+        state.provided[row] = alone.provided[0].roll(shift, dims=-1)
+
+    def force_text_token(self, row: int, token: int) -> None:
+        """Make `row` output this text token at the next `step`, instead of sampling it."""
+        state = self._streaming_state
+        position = (state.offset + self.lm_model.delays[0]) % state.cache.shape[2]
+        state.cache[row, 0, position] = token
+        state.provided[row, 0, position] = True
+
+    def force_silence(self, row: int) -> None:
+        """Make `row` output silence, and no text, at the next `step`."""
+        state = self._streaming_state
+        self.force_text_token(row, self.zero_text_code)
+        for k, token in enumerate(SILENCE_TOKENS.tolist(), start=1):
+            position = (state.offset + self.lm_model.delays[k]) % state.cache.shape[2]
+            state.cache[row, k, position] = token
+            state.provided[row, k, position] = True
 
     def depformer_step(
         self,
