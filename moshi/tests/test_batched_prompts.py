@@ -15,11 +15,11 @@ CONTEXT = 48
 DELAYS = [0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1]
 
 
-def make_gen(batch_size: int) -> LMGen:
+def make_gen(batch_size: int, context: int = CONTEXT, max_pinned: int = 32) -> LMGen:
     torch.manual_seed(0)
     lm = LMModel(
         delays=DELAYS, n_q=16, dep_q=16, card=2048, text_card=100, dim=32, num_heads=2,
-        num_layers=2, hidden_scale=2, causal=True, context=CONTEXT, max_period=10000,
+        num_layers=2, hidden_scale=2, causal=True, context=context, max_period=10000,
         gating="silu", norm="rms_norm_f32", positional_embedding="rope",
         existing_text_padding_id=3, depformer_dim=16, depformer_num_heads=2,
         depformer_num_layers=1, depformer_causal=True, depformer_multi_linear=True,
@@ -29,7 +29,7 @@ def make_gen(batch_size: int) -> LMGen:
     lm.to(torch.float64).eval()
     gen = LMGen(lm, device="cpu", use_sampling=False, sample_rate=24000,
                 audio_silence_frame_cnt=2, prefill_system_prompt=True,
-                pin_system_prompt=True, max_pinned_frames=32, return_logits=True)
+                pin_system_prompt=True, max_pinned_frames=max_pinned, return_logits=True)
     gen.streaming_forever(batch_size)
     return gen
 
@@ -50,9 +50,9 @@ HEARD = torch.randint(0, 2048, (2, 8, 4 * CONTEXT), generator=g)
 
 
 @torch.no_grad()
-def solo_run(prompt, row: int, begin: int, end: int):
+def solo_run(prompt, row: int, begin: int, end: int, context: int = CONTEXT):
     """The same prompt alone, with as much memory as a row gets."""
-    gen = make_gen(1)
+    gen = make_gen(1, context, min(32, context - 1))
     gen.voice_prompt_embeddings, gen.voice_prompt_cache, gen.text_prompt_tokens = prompt
     gen.step_system_prompts(None)
     # Rows remember CONTEXT - max_pinned_frames frames, a lone short prompt leaves room for more.
@@ -98,6 +98,23 @@ def test_full_length_prompt_matches_solo_after_forgetting():
     start(gen, [PROMPTS[0], full])
     for t in range(steps):
         assert_same(gen.step(HEARD[:, :, t:t + 1]), 1, solo[t])
+
+
+@torch.no_grad()
+def test_short_prompt_stays_pinned_for_the_whole_chat():
+    """Long after the context started to slide, and while the other agent keeps being swapped."""
+    frames = 5 + 2 + 3 + 2
+    steps = 4 * CONTEXT
+    # Alone, with a context that leaves the same room for the conversation.
+    solo = solo_run(PROMPTS[0], 0, 0, steps, context=frames + WINDOW)
+    gen = make_gen(2)
+    start(gen, PROMPTS[:2])
+    for t in range(steps):
+        if t in (20, 70, 150):
+            gen.restart_row(1, *PROMPTS[2], keep_history=t == 20)
+        if 100 <= t < 110:
+            gen.force_silence(1)
+        assert_same(gen.step(HEARD[:, :, t:t + 1]), 0, solo[t])
 
 
 @torch.no_grad()
