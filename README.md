@@ -20,6 +20,8 @@ Based on https://github.com/surebabu2007/Personaplex-oneclicker
    * **RTX A4500 / RTX A5000 / RTX 4000 Ada:** Budget options. They work, but the AI may have slightly slower response times or long silences.
    * **RTX 5090 /  Other expensive GPUs:** They'll work great but are completely overkill, only use if availability calls for it. <br> <br>
    
+   *If the GPU list has a CUDA version filter, choose **12.8 or newer**. Machines with older NVIDIA drivers may not be able to start this template.*
+
 3. In **Storage Configuration**, Make sure "Volume Disk" is selected.
 4. Scroll to the bottom and click **Deploy On-Demand**. 
 5. Look at the "Connect" Tab and wait about 5 minutes for "Port 8998 PersonaPlex" to be green, then click on it. If there's a Cloudflare error, check the "Logs" tab for errors.
