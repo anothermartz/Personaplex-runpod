@@ -17,9 +17,10 @@ Based on https://github.com/surebabu2007/Personaplex-oneclicker
 *(⚠️ NOTE: You MUST select a GPU with at least **20GB** of VRAM or it will crash with an Out of Memory error!)* <br> <br>
 <ins>**Recommended GPUs:**</ins>
    * **RTX 3090 / RTX A6000 / RTX PRO 4500 / RTX 4090:** Best balance of speed and price.
-   * **Not recommended: RTX A5000 / RTX A4500 / RTX 4000 Ada.** The A5000 was too slow for live chat in testing, with replies falling further and further behind. The other two are untested, but likely to have the same problem.
    * **RTX 5090 /  Other expensive GPUs:** They'll work great but are completely overkill, only use if availability calls for it. <br> <br>
    
+   **Not recommended: RTX A5000 / RTX A4500 / RTX 4000 Ada.** The A5000 was too slow for live chat in testing, with replies falling further and further behind. The other two are untested, but likely to have the same problem.
+
    *If the GPU list has a CUDA version filter, choose **12.8 or newer**. Machines with older NVIDIA drivers may not be able to start this template.*
 
 3. In **Storage Configuration**, Make sure "Volume Disk" is selected.
