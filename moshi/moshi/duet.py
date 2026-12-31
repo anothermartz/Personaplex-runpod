@@ -70,6 +70,25 @@ def script_line(tokenizer, line: str) -> list[int]:
     return frames
 
 
+def natural_line(tokenizer, line: str) -> list[int]:
+    """Like `script_line`, but at the faster pace measured when the model speaks freely.
+
+    Used for nudges. For whole lines it was not more accurate than `script_line`.
+    """
+    frames, due = [WORD_START], 1.0
+    for word in line.split():
+        frames += tokenizer.encode(word)
+        letters = len(word.rstrip(".,;:!?"))
+        pause = 1 if word[-1] in ",;:" else 4 if word[-1] in ".?!" else 0
+        due = max(due + 0.435 * letters + 0.7 + pause, len(frames))
+        gap = round(due) - len(frames)
+        if gap > 0:
+            frames += [PAD] * (gap - 1) + [WORD_START]
+    if frames[-1] == WORD_START:
+        frames[-1] = PAD
+    return frames
+
+
 class TurnKeeper:
     """Makes an agent that has talked for too long give the other one a chance.
 
@@ -216,7 +235,7 @@ class Duet:
         if not any(self.scripts) and not any(self.lines):
             words = NUDGES[self.nudges % len(NUDGES)]
             self.nudges += 1
-            self.scripts[agent].extend(script_line(self.state.text_tokenizer, words))
+            self.scripts[agent].extend(natural_line(self.state.text_tokenizer, words))
 
     def stop(self, agent: int) -> None:
         """Take an agent out: it says and hears nothing, but keeps its memory."""
