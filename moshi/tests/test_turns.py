@@ -104,3 +104,13 @@ def test_floor_by_hand():
     assert keeper.held is None
     keeper.update(["", ""], BOTH)
     assert keeper.held == 1
+
+
+def test_switching_auto_off_lets_go():
+    keeper = TurnKeeper(True, 10)
+    talk(keeper, 130, a=" word")
+    keeper.update([" end.", ""], BOTH)
+    assert keeper.held == 0
+    keeper.set_auto(False, 10)
+    talk(keeper, 200, a=" word")
+    assert keeper.held is None
