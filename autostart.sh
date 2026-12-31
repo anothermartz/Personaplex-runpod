@@ -42,34 +42,35 @@ cd "$APP_DIR" || exit 1
 # Set the Python path now that we are in the right folder
 export PYTHONPATH="$APP_DIR/moshi"
 
-# --- 3. HARDWARE ARCHITECTURE CHECK ---
-CURRENT_ARCH=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d ' ')
-
-if [[ "$CURRENT_ARCH" == 12.* ]]; then
-    # RTX 50-series and RTX PRO Blackwell cards need PyTorch 2.7 or newer, built for CUDA 12.8
-    ENV_DIR="venv_blackwell"
-else
-    # Ada/Ampere cards use the PyTorch version from requirements.txt
-    ENV_DIR="venv_standard"
+# --- 3. HARDWARE AND PYTHON ENVIRONMENT CHECK ---
+if ! nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader; then
+    echo "ERROR: No working GPU found on this pod. Terminate it and deploy a new one."
+    exit 1
 fi
-echo "Routing to $ENV_DIR (GPU compute capability: ${CURRENT_ARCH:-unknown})..."
+
+# Reuse the PyTorch that comes with the pod's image when it can really run on this GPU. That is much faster.
+# RTX 50-series and RTX PRO Blackwell cards need PyTorch 2.7 or newer, which older images don't have.
+if python3 -c "import torch; torch.ones(1, device='cuda').add_(1).item(); print('Using the image\'s PyTorch', torch.__version__)"; then
+    ENV_DIR="venv_standard"
+else
+    echo "This image's PyTorch does not run on this GPU, so a separate copy is needed."
+    ENV_DIR="venv_blackwell"
+fi
 
 build_env() {
-    if [ "$ENV_DIR" = "venv_blackwell" ]; then
+    if [ "$ENV_DIR" = "venv_standard" ]; then
+        python3 -m venv "$ENV_DIR" --system-site-packages || return 1
+        source "$ENV_DIR/bin/activate"
+    else
         python3 -m venv "$ENV_DIR" || return 1
         source "$ENV_DIR/bin/activate"
         pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128 || return 1
-        # requirements.txt and the app both ask for PyTorch below 2.5, which would replace the one above.
-        # So install everything except torch, and install the app without its dependencies.
-        grep -v '^torch' ./moshi/requirements.txt > "$TMPDIR/requirements-no-torch.txt"
-        pip install -r "$TMPDIR/requirements-no-torch.txt" accelerate || return 1
-        pip install --no-deps ./moshi/. || return 1
-    else
-        python3 -m venv "$ENV_DIR" --system-site-packages || return 1
-        source "$ENV_DIR/bin/activate"
-        pip install -r ./moshi/requirements.txt || return 1
-        pip install ./moshi/. accelerate huggingface_hub || return 1
     fi
+    # requirements.txt and the app both ask for PyTorch below 2.5, which would replace the one chosen above.
+    # So install everything except torch, and install the app without its dependencies.
+    grep -v '^torch' ./moshi/requirements.txt > "$TMPDIR/requirements-no-torch.txt"
+    pip install -r "$TMPDIR/requirements-no-torch.txt" accelerate || return 1
+    pip install --no-deps ./moshi/. || return 1
 }
 
 # Passes only if every package is there and PyTorch can really run on this GPU
@@ -81,13 +82,13 @@ print('Environment OK: PyTorch', torch.__version__, 'on', torch.cuda.get_device_
 }
 
 # Rebuild when the environment is missing, unfinished, unusable on this GPU, or made for other requirements
-REQUIREMENTS_ID="v1 $(sha256sum < ./moshi/requirements.txt)"
+REQUIREMENTS_ID="v2 $(sha256sum < ./moshi/requirements.txt)"
 STAMP="$ENV_DIR/requirements.id"
 if [ -d "$ENV_DIR" ] && { [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" = "$REQUIREMENTS_ID" ]; } && check_env; then
     source "$ENV_DIR/bin/activate"
 else
     if [ "$ENV_DIR" = "venv_blackwell" ]; then
-        echo "Building $ENV_DIR. This can take up to 40 minutes on RTX 50-series and RTX PRO Blackwell cards..."
+        echo "Building $ENV_DIR. This can take up to 40 minutes, because PyTorch has to be installed too..."
     else
         echo "Building $ENV_DIR (this takes a few minutes)..."
     fi
