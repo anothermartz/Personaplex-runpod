@@ -9,7 +9,7 @@ os.environ.setdefault("NO_TORCH_COMPILE", "1")
 import pytest
 import torch
 
-from moshi.models.lm import LMGen, LMModel
+from moshi.models.lm import SILENCE_TOKENS, LMGen, LMModel
 
 CONTEXT = 48
 DELAYS = [0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1]
@@ -43,68 +43,123 @@ def make_prompt(frames: int, tokens: list[int], seed: int):
     )
 
 
-PROMPTS = [make_prompt(5, [10, 11, 12], 1), make_prompt(9, list(range(20, 34)), 2)]
+PROMPTS = [make_prompt(5, [10, 11, 12], 1), make_prompt(9, list(range(20, 34)), 2),
+           make_prompt(6, list(range(40, 57)), 5)]
+g = torch.Generator().manual_seed(3)
+HEARD = torch.randint(0, 2048, (2, 8, 4 * CONTEXT), generator=g)
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
-def test_rows_match_solo_runs(order):
-    steps = 3 * CONTEXT  # long enough for the sliding context to wrap
-    g = torch.Generator().manual_seed(3)
-    heard = torch.randint(0, 2048, (2, 8, steps), generator=g)
-    prompts = [PROMPTS[i] for i in order]
+def solo_run(prompt, row: int, begin: int, end: int):
+    """The same prompt alone, with as much memory as a row gets."""
+    gen = make_gen(1)
+    gen.voice_prompt_embeddings, gen.voice_prompt_cache, gen.text_prompt_tokens = prompt
+    gen.step_system_prompts(None)
+    # Rows remember CONTEXT - max_pinned_frames frames, a lone short prompt leaves room for more.
+    # They must agree until the row starts to forget.
+    return [gen.step(HEARD[row:row + 1, :, t:t + 1]) for t in range(begin, end)]
 
-    solo = []
-    for row, (embeddings, cache, tokens) in enumerate(prompts):
-        gen = make_gen(1)
-        gen.voice_prompt_embeddings, gen.voice_prompt_cache = embeddings, cache
-        gen.text_prompt_tokens = tokens
-        gen.step_system_prompts(None)
-        solo.append([gen.step(heard[row:row + 1, :, t:t + 1]) for t in range(steps)])
 
+def assert_same(actual, row, expected):
+    out, (text_logits, audio_logits) = actual
+    solo_out, (solo_text, solo_audio) = expected
+    torch.testing.assert_close(text_logits[row], solo_text[0])
+    torch.testing.assert_close(audio_logits[row], solo_audio[0])
+    assert torch.equal(out[row], solo_out[0])
+
+
+def start(gen, prompts):
+    gen.start_rows()
+    for row, prompt in enumerate(prompts):
+        gen.restart_row(row, *prompt)
+
+
+WINDOW = CONTEXT - 32
+
+
+@torch.no_grad()
+def test_rows_match_solo_runs():
     gen = make_gen(2)
-    gen.prefill_system_prompts_batch(prompts)
-    # Same sliding window as a lone short prompt only until the ring wraps, compare up to there.
-    window = CONTEXT - gen.system_prompt_frames
-    for t in range(steps):
-        out, (text_logits, audio_logits) = gen.step(heard[:, :, t:t + 1])
+    start(gen, PROMPTS[:2])
+    solo = [solo_run(PROMPTS[row], row, 0, WINDOW) for row in range(2)]
+    for t in range(WINDOW):
+        out = gen.step(HEARD[:, :, t:t + 1])
         for row in range(2):
-            longest = len(prompts[row][2]) == 14
-            if t >= window and not longest:
-                continue
-            solo_out, (solo_text, solo_audio) = solo[row][t]
-            torch.testing.assert_close(text_logits[row], solo_text[0])
-            torch.testing.assert_close(audio_logits[row], solo_audio[0])
-            assert torch.equal(out[row], solo_out[0])
-        assert torch.isfinite(text_logits).all()
+            assert_same(out, row, solo[row][t])
 
 
 @torch.no_grad()
-def test_reset_and_forced_text():
+def test_full_length_prompt_matches_solo_after_forgetting():
+    """A prompt that fills all the reserved frames has the same memory alone and in a pair."""
+    full = make_prompt(8, [7] * 20, 6)  # 8 + 2 + 20 + 2 = 32 frames
+    steps = 3 * CONTEXT
+    solo = solo_run(full, 1, 0, steps)
     gen = make_gen(2)
-    gen.prefill_system_prompts_batch(PROMPTS)
-    heard = torch.zeros(2, 8, 1, dtype=torch.long)
-    first = [gen.step(heard)[1][0] for _ in range(5)]
-    gen.reset_streaming()
-    gen.prefill_system_prompts_batch(PROMPTS)
-    for expected in first:
-        torch.testing.assert_close(gen.step(heard)[1][0], expected)
+    start(gen, [PROMPTS[0], full])
+    for t in range(steps):
+        assert_same(gen.step(HEARD[:, :, t:t + 1]), 1, solo[t])
 
-    gen.reset_streaming()
-    gen.prefill_system_prompts_batch(PROMPTS)
+
+@torch.no_grad()
+@pytest.mark.parametrize("at", [5, 23, 3 * CONTEXT + 7])  # before and after the ring wraps
+def test_restarting_one_row(at):
+    """The restarted row starts afresh, and the other one doesn't notice."""
+    end = at + WINDOW
+    plain, restarted = make_gen(2), make_gen(2)
+    start(plain, PROMPTS[:2])
+    start(restarted, PROMPTS[:2])
+    solo = solo_run(PROMPTS[2], 0, at, end)
+    for t in range(end):
+        if t == at:
+            restarted.restart_row(0, *PROMPTS[2])
+        expected = plain.step(HEARD[:, :, t:t + 1])
+        actual = restarted.step(HEARD[:, :, t:t + 1])
+        torch.testing.assert_close(actual[1][0][1], expected[1][0][1])
+        assert torch.equal(actual[0][1], expected[0][1])
+        # The first output still shows the frame before the restart, because of the delays.
+        if t > at:
+            assert_same(actual, 0, solo[t - at])
+
+
+@torch.no_grad()
+def test_new_prompt_with_the_same_memory():
+    """The row changes its output but keeps its history, and the other one doesn't notice."""
+    plain, swapped, fresh = make_gen(2), make_gen(2), make_gen(2)
+    for gen in (plain, swapped, fresh):
+        start(gen, PROMPTS[:2])
+    at = 10
+    for t in range(at + 5):
+        if t == at:
+            swapped.restart_row(0, *PROMPTS[2], keep_history=True)
+            fresh.restart_row(0, *PROMPTS[2])
+        text = [gen.step(HEARD[:, :, t:t + 1])[1][0] for gen in (plain, swapped, fresh)]
+        torch.testing.assert_close(text[1][1], text[0][1])
+        assert torch.isfinite(text[1]).all()
+        if t >= at:
+            assert not torch.allclose(text[1][0], text[0][0])
+            assert not torch.allclose(text[1][0], text[2][0])
+
+
+@torch.no_grad()
+def test_forced_text_and_silence():
+    gen = make_gen(2)
+    start(gen, PROMPTS[:2])
     script = [0, 42, 43, 3]
-    texts = []
+    outs = []
     for t in range(8):
         if t < len(script):
             gen.force_text_token(1, script[t])
-        texts.append(gen.step(heard)[0][:, 0, 0].tolist())
+            gen.force_silence(0)
+        outs.append(gen.step(HEARD[:, :, t:t + 1])[0])
     lag = max(DELAYS)
-    assert [row[1] for row in texts[lag:lag + len(script)]] == script
-    assert [row[0] for row in texts[lag:lag + len(script)]] != script
+    forced = outs[lag:lag + len(script)]
+    assert [out[1, 0, 0].item() for out in forced] == script
+    for out in forced:
+        assert out[0, :9, 0].tolist() == [3, *SILENCE_TOKENS.tolist()]
 
 
 @torch.no_grad()
 def test_too_long_prompt_is_refused():
     gen = make_gen(2)
     with pytest.raises(ValueError):
-        gen.prefill_system_prompts_batch([PROMPTS[0], make_prompt(5, [5] * 40, 4)])
+        start(gen, [make_prompt(5, [5] * 40, 4), PROMPTS[0]])

@@ -36,4 +36,5 @@ Click **Listen to two agents talk to each other** at the top of the page, or add
 
 * Both agents run on one pod and share one copy of the model. Choose a GPU with at least **24GB** of VRAM.
 * Only one conversation runs at a time, either yours or theirs.
-* You don't need a microphone. You can set each volume, pause, make an agent say a line, and download the recording at the end.
+* You don't need a microphone. You can set each volume, make an agent say a line, and download the recording at the end.
+* Stop and start each agent, or both. You can change an agent's prompt or voice at any time, and choose whether it remembers the chat so far.

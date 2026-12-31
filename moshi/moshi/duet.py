@@ -7,9 +7,13 @@ only listens: it gets the two voices as separate tracks, plus their text.
 WebSocket protocol of /api/duet:
   client -> server, JSON:
     {"agents": [{"name", "voice", "prompt"}, {...}], "opening": str, "first": 0 | 1}   (once)
-    {"type": "pause"} | {"type": "resume"} | {"type": "say", "agent": 0 | 1, "text": str}
+    {"type": "stop", "agents": [0, 1]}   (either or both)
+    {"type": "start", "agents": [{"index", "name", "voice", "prompt", "remember"}, ...]}
+        Also applies a new prompt to an agent that is running. A stopped agent with nothing
+        changed carries on where it was, unless "remember" is false.
+    {"type": "say", "agent": 0 | 1, "text": str}
   server -> client:
-    JSON {"type": "status" | "live" | "text" | "speed" | "error", ...}
+    JSON {"type": "status" | "live" | "running" | "text" | "speed" | "notice" | "error", ...}
     binary: one frame of agent 0 then one frame of agent 1, 16-bit PCM, 24 kHz mono each
 """
 import asyncio
@@ -57,19 +61,22 @@ def script_line(tokenizer, line: str) -> list[int]:
     return frames
 
 
+def parse_agent(agent, number: int, voices: list[str]) -> dict:
+    name = str(agent.get("name") or f"Agent {number}").strip()[:40]
+    prompt = str(agent.get("prompt") or "").strip()
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise DuetError(f"{name}'s prompt is longer than {MAX_PROMPT_CHARS} characters.")
+    if agent.get("voice") not in voices:
+        raise DuetError(f"{name}'s voice was not found on the server.")
+    if name.lower() not in prompt.lower():
+        prompt = f"{prompt} Your name is {name}.".strip()
+    return {"name": name, "prompt": prompt, "voice": agent["voice"]}
+
+
 def parse_setup(setup, voices: list[str]) -> tuple[list[dict], str, int]:
     try:
-        agents = []
-        for number, agent in enumerate(setup["agents"], start=1):
-            name = str(agent.get("name") or f"Agent {number}").strip()[:40]
-            prompt = str(agent.get("prompt") or "").strip()
-            if len(prompt) > MAX_PROMPT_CHARS:
-                raise DuetError(f"{name}'s prompt is longer than {MAX_PROMPT_CHARS} characters.")
-            if agent.get("voice") not in voices:
-                raise DuetError(f"{name}'s voice was not found on the server.")
-            if name.lower() not in prompt.lower():
-                prompt = f"{prompt} Your name is {name}.".strip()
-            agents.append({"name": name, "prompt": prompt, "voice": agent["voice"]})
+        agents = [parse_agent(agent, number, voices)
+                  for number, agent in enumerate(setup["agents"], start=1)]
         if len(agents) != 2:
             raise DuetError("Exactly two agents are needed.")
         first = 1 if setup.get("first") == 1 else 0
@@ -85,6 +92,7 @@ class Duet:
     def __init__(self, state, agents: list[dict], opening: str, first: int):
         self.state = state
         self.agents = agents
+        self.running = [True, True]
         # Text tokens each agent is made to say. Empty means it speaks freely.
         self.scripts: list[deque[int]] = [deque(), deque()]
         if opening:
@@ -94,25 +102,42 @@ class Duet:
         self.heard = torch.zeros(2, 1, state.frame_size, device=state.device)
 
     def say(self, agent: int, line: str) -> None:
+        if not self.running[agent]:
+            raise DuetError(f"{self.agents[agent]['name']} is stopped. Start them first.")
         self.scripts[agent].extend(script_line(self.state.text_tokenizer, line))
 
+    def stop(self, agent: int) -> None:
+        """Take an agent out: it says and hears nothing, but keeps its memory."""
+        self.running[agent] = False
+        self.scripts[agent].clear()
+
+    def start(self, agent: int, setup: dict, remember: bool) -> None:
+        """Bring an agent back, or give it a new prompt or voice, without disturbing the other."""
+        if setup != self.agents[agent] or not remember:
+            self.load(agent, setup, remember)
+            self.agents[agent] = setup
+            self.scripts[agent].clear()
+        self.running[agent] = True
+
     @torch.no_grad()
-    def prefill(self) -> None:
+    def load(self, agent: int, setup: dict, remember: bool) -> None:
         state = self.state
-        state.mimi.reset_streaming()
-        state.lm_gen.reset_streaming()
-        prompts = []
-        for agent in self.agents:
-            voice = torch.load(
-                Path(state.voice_prompt_dir) / agent["voice"], map_location=state.device,
-                weights_only=True,
-            )
-            tokens = state.encode_system_prompt(agent["prompt"])
-            prompts.append((voice["embeddings"], voice["cache"], tokens))
+        voice = torch.load(
+            Path(state.voice_prompt_dir) / setup["voice"], map_location=state.device,
+            weights_only=True,
+        )
+        tokens = state.encode_system_prompt(setup["prompt"])
         try:
-            state.lm_gen.prefill_system_prompts_batch(prompts)
+            state.lm_gen.restart_row(
+                agent, voice["embeddings"], voice["cache"], tokens, keep_history=remember)
         except ValueError as err:
-            raise DuetError("One of the prompts is too long. Please shorten it.") from err
+            raise DuetError(f"{setup['name']}'s prompt is too long. Please shorten it.") from err
+
+    def prefill(self) -> None:
+        self.state.mimi.reset_streaming()
+        self.state.lm_gen.start_rows()
+        for agent, setup in enumerate(self.agents):
+            self.load(agent, setup, remember=False)
 
     @torch.no_grad()
     def step(self) -> tuple[bytes, list[str]] | None:
@@ -120,17 +145,26 @@ class Duet:
         state = self.state
         codes = state.mimi.encode(self.heard)
         for row, script in enumerate(self.scripts):
-            if script:
+            if not self.running[row]:
+                state.lm_gen.force_silence(row)
+            elif script:
                 state.lm_gen.force_text_token(row, script.popleft())
         tokens = state.lm_gen.step(codes)
         if tokens is None:
             return None
         pcm = state.mimi.decode(tokens[:, 1:9])
+        for row in range(2):
+            if not self.running[row]:
+                pcm[row] = 0
         self.heard = pcm.flip(0)
+        for row in range(2):
+            if not self.running[row]:
+                self.heard[row] = 0
         samples = (pcm[:, 0].float().clamp(-1, 1) * 32767).to(torch.int16).cpu().numpy()
         texts = []
-        for token in tokens[:, 0, 0].tolist():
-            piece = "" if token in (PAD, WORD_START) else state.text_tokenizer.id_to_piece(token)
+        for row, token in enumerate(tokens[:, 0, 0].tolist()):
+            silent = token in (PAD, WORD_START) or not self.running[row]
+            piece = "" if silent else state.text_tokenizer.id_to_piece(token)
             texts.append(piece.replace("▁", " "))
         return samples.tobytes(), texts
 
@@ -181,9 +215,29 @@ async def _run(state, ws, agents, opening, first) -> None:
         raise DuetError("This GPU doesn't have enough memory for two agents. "
                         "Use one with at least 24 GB.") from err
 
-    playing = asyncio.Event()
-    playing.set()
+    changed = asyncio.Event()  # something happened while both agents were stopped
     closed = False
+
+    async def handle(command) -> None:
+        kind = command["type"]
+        if kind == "say":
+            duet.say(1 if command["agent"] == 1 else 0, str(command["text"])[:MAX_LINE_CHARS])
+            return
+        try:
+            if kind == "stop":
+                for agent in command["agents"]:
+                    duet.stop(1 if agent == 1 else 0)
+            elif kind == "start":
+                voices = list_voices(state.voice_prompt_dir)
+                setups = [(1 if agent["index"] == 1 else 0, agent) for agent in command["agents"]]
+                # Check them all first, so that starting both is all or nothing.
+                parsed = [(i, parse_agent(agent, i + 1, voices), agent.get("remember") is not False)
+                          for i, agent in setups]
+                for i, agent, remember in parsed:
+                    duet.start(i, agent, remember)
+        finally:
+            changed.set()
+            await ws.send_json({"type": "running", "agents": duet.running})
 
     async def listen() -> None:
         nonlocal closed
@@ -192,20 +246,14 @@ async def _run(state, ws, agents, opening, first) -> None:
                 if message.type != aiohttp.WSMsgType.TEXT:
                     continue
                 try:
-                    command = json.loads(message.data)
-                    kind = command["type"]
-                    if kind == "pause":
-                        playing.clear()
-                    elif kind == "resume":
-                        playing.set()
-                    elif kind == "say":
-                        duet.say(1 if command["agent"] == 1 else 0,
-                                 str(command["text"])[:MAX_LINE_CHARS])
-                except (KeyError, TypeError, ValueError):
+                    await handle(json.loads(message.data))
+                except DuetError as err:
+                    await ws.send_json({"type": "notice", "message": str(err)})
+                except (KeyError, TypeError, ValueError, AttributeError):
                     logger.warning("ignored an invalid command from the page")
         finally:
             closed = True
-            playing.set()
+            changed.set()
 
     listener = asyncio.create_task(listen())
     try:
@@ -214,8 +262,9 @@ async def _run(state, ws, agents, opening, first) -> None:
         due = time.monotonic() - LEAD_SECONDS
         frame, busy = 0, 0.0
         while not closed:
-            if not playing.is_set():
-                await playing.wait()
+            if not any(duet.running):
+                changed.clear()
+                await changed.wait()
                 due = time.monotonic() - LEAD_SECONDS
                 continue
             started = time.monotonic()

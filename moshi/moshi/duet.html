@@ -47,6 +47,13 @@ button.stop { border-color: #9a3b3b; color: #9a3b3b; }
        display: grid; place-items: center; font: 500 2.2em 'Fraunces', Georgia, serif;
        box-shadow: 0 0 0 calc(var(--level, 0) * 26px) color-mix(in srgb, var(--who) 28%, transparent); }
 .speaker h2 { font: 500 1.3em 'Fraunces', Georgia, serif; overflow-wrap: anywhere; }
+.speaker .row { justify-content: center; }
+.speaker.off .orb { opacity: 0.35; }
+.speaker .fields { text-align: left; }
+.speaker details { margin-top: 14px; }
+.speaker summary { cursor: pointer; font-weight: 600; color: var(--who); }
+.speaker details > div { margin-top: 12px; }
+.check { display: flex; gap: 8px; align-items: baseline; font-weight: 400; }
 .volume { justify-content: center; font-size: 0.88em; color: var(--soft); margin-top: 8px; flex-wrap: nowrap; }
 .volume input { width: 150px; accent-color: var(--who); }
 #status { text-align: center; margin-bottom: 18px; color: var(--soft); }
@@ -84,8 +91,13 @@ button.stop { border-color: #9a3b3b; color: #9a3b3b; }
 
   <section id="live" hidden>
     <p id="status" role="status"></p>
+    <div class="error" id="notice" role="alert" hidden></div>
     <div class="pair" id="speakers"></div>
-    <div class="card wide"><div id="transcript"></div></div>
+    <div class="row actions">
+      <button id="startBoth" type="button">Start both</button>
+      <button id="stopBoth" type="button">Stop both</button>
+    </div>
+    <div class="card wide" style="margin-top: 20px"><div id="transcript"></div></div>
     <form class="card wide" id="sayForm">
       <label for="line">Make one of them say something</label>
       <div class="row">
@@ -95,7 +107,6 @@ button.stop { border-color: #9a3b3b; color: #9a3b3b; }
       </div>
     </form>
     <div class="row actions">
-      <button id="pause" type="button">Pause</button>
       <button id="stop" type="button" class="stop">End conversation</button>
       <a class="button" id="download" hidden>Download recording</a>
       <button id="again" type="button" class="main" hidden>New conversation</button>
@@ -124,13 +135,14 @@ const SCENES = {
 };
 const $ = id => document.getElementById(id);
 const cards = [...document.querySelectorAll('[data-agent]')];
-let names = ['', ''], socket, audio, tracks, playAt, sources, recorder, chunks, bubbles, paused, ended, wasLive;
+let names = ['', ''], socket, audio, tracks, playAt, sources, recorder, chunks, bubbles, running, idleTimer, ended, wasLive;
 
 cards.forEach((card, i) => {
-  card.innerHTML = `
+  // The fields move into the live view and back, so edits carry over.
+  card.innerHTML = `<div class="fields" id="fields${i}">
     <label for="name${i}">Name</label><input type="text" id="name${i}" maxlength="40" required>
     <label for="voice${i}">Voice</label><select id="voice${i}" required></select>
-    <label for="prompt${i}">Who they are</label><textarea id="prompt${i}" maxlength="1000"></textarea>`;
+    <label for="prompt${i}">Who they are</label><textarea id="prompt${i}" maxlength="1000"></textarea></div>`;
 });
 for (const title in SCENES) {
   const button = document.createElement('button');
@@ -181,18 +193,19 @@ async function init() {
   fill(Object.values(SCENES)[0]);
   try { const saved = JSON.parse(localStorage.getItem(STORE)); if (saved) fill(saved); } catch {}
 }
-$('name0').oninput = $('name1').oninput = showNames;
+$('name0').oninput = $('name1').oninput = () => { if (!$('setup').hidden) showNames(); };
 
 $('setup').onsubmit = event => {
   event.preventDefault();
   const setup = read();
-  try { localStorage.setItem(STORE, JSON.stringify(setup)); } catch {}
+  remember();
   start(setup);
 };
+function remember() { try { localStorage.setItem(STORE, JSON.stringify(read())); } catch {} }
 
 function start(setup) {
   showError('');
-  bubbles = [null, null]; paused = ended = wasLive = false; sources = new Set(); chunks = [];
+  bubbles = [null, null]; ended = wasLive = false; running = [true, true]; sources = new Set(); chunks = [];
   audio = new AudioContext({ sampleRate: RATE });
   audio.resume();
   playAt = 0;
@@ -205,14 +218,21 @@ function start(setup) {
     pan.connect(meter); pan.connect(tape); pan.connect(volume); volume.connect(audio.destination);
     const card = document.createElement('div');
     card.className = 'card speaker ' + 'ab'[i];
-    card.innerHTML = '<div class="orb" aria-hidden="true"></div><h2></h2><div class="row volume"><span>Volume</span><input type="range" min="0" max="1.5" step="0.05" value="1"></div>';
+    card.innerHTML = '<div class="orb" aria-hidden="true"></div><h2></h2><div class="row volume"><span>Volume</span><input type="range" min="0" max="1.5" step="0.05" value="1"></div>'
+      + '<div class="row" style="margin-top: 14px"><button type="button" class="toggle"></button></div>'
+      + '<details><summary>Change prompt or voice</summary><div><label class="check"><input type="checkbox" checked> Remember the chat so far</label>'
+      + '<div class="row" style="margin-top: 14px"><button type="button" class="apply">Apply now</button></div></div></details>';
     card.querySelector('.orb').textContent = [...name][0].toUpperCase();
     card.querySelector('h2').textContent = name;
     const slider = card.querySelector('input');
     slider.setAttribute('aria-label', `Volume of ${name}`);
     slider.oninput = () => { volume.gain.value = slider.value; };
+    const keep = card.querySelector('[type=checkbox]');
+    card.querySelector('details > div').prepend($('fields' + i));
+    card.querySelector('.toggle').onclick = () => running[i] ? send({ type: 'stop', agents: [i] }) : startAgents([i]);
+    card.querySelector('.apply').onclick = () => startAgents([i]);
     $('speakers').append(card);
-    return { input: pan, meter, orb: card.querySelector('.orb') };
+    return { input: pan, meter, card, keep, slider, orb: card.querySelector('.orb') };
   });
   recorder = new MediaRecorder(tape.stream);
   recorder.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
@@ -224,10 +244,12 @@ function start(setup) {
   };
 
   $('transcript').replaceChildren();
-  $('pause').textContent = 'Pause';
+  $('notice').hidden = true;
+  $('startBoth').hidden = $('stopBoth').hidden = true;
+  showRunning();
   $('setup').hidden = true; $('live').hidden = false;
   $('download').hidden = $('again').hidden = true;
-  $('stop').hidden = false; $('pause').hidden = $('sayForm').hidden = true;
+  $('stop').hidden = false; $('sayForm').hidden = true; $('speakers').hidden = true;
   $('status').textContent = 'Connecting…';
 
   const url = new URL('api/duet', location.href);
@@ -250,12 +272,14 @@ function handle(message) {
   if (message.type === 'status') $('status').textContent = message.message;
   else if (message.type === 'error') finish(message.message);
   else if (message.type === 'text') write(message);
+  else if (message.type === 'notice') { $('notice').textContent = message.message; $('notice').hidden = false; }
+  else if (message.type === 'running') { running = message.agents; showRunning(); }
   else if (message.type === 'live') {
     wasLive = true;
     recorder.start(1000);
     $('status').textContent = 'Live';
-    $('pause').hidden = $('sayForm').hidden = false;
-  } else if (message.type === 'speed' && !paused) {
+    $('sayForm').hidden = $('speakers').hidden = $('startBoth').hidden = $('stopBoth').hidden = false;
+  } else if (message.type === 'speed' && running.some(Boolean)) {
     $('status').textContent = message.load > 1
       ? 'Live, but this GPU is too slow for two agents, so expect gaps' : 'Live';
   }
@@ -311,15 +335,44 @@ function draw() {
 
 function send(command) { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(command)); }
 
-$('pause').onclick = async () => {
-  paused = !paused;
-  send({ type: paused ? 'pause' : 'resume' });
-  $('pause').textContent = paused ? 'Resume' : 'Pause';
-  $('status').textContent = paused ? 'Paused. The pod is still running and costs the same.' : 'Live';
-  // Stopping the audio clock keeps whatever is already buffered for later.
-  if (paused) { recorder.pause(); await audio.suspend(); }
-  else { await audio.resume(); recorder.resume(); }
-};
+function startAgents(which) {
+  $('notice').hidden = true;
+  const setup = read();
+  send({ type: 'start', agents: which.map(i => ({ ...setup.agents[i], index: i, remember: tracks[i].keep.checked })) });
+  for (const i of which) {
+    tracks[i].keep.checked = true;
+    tracks[i].card.querySelector('details').open = false;
+  }
+  showNames();
+  which.forEach(i => {
+    tracks[i].card.querySelector('h2').textContent = names[i];
+    bubbles[i] = null;
+    tracks[i].orb.textContent = [...names[i]][0].toUpperCase();
+    tracks[i].slider.setAttribute('aria-label', `Volume of ${names[i]}`);
+  });
+  remember();
+}
+function showRunning() {
+  tracks.forEach(({ card }, i) => {
+    card.classList.toggle('off', !running[i]);
+    card.querySelector('.toggle').textContent = running[i] ? 'Stop' : 'Start';
+    card.querySelector('.toggle').setAttribute('aria-label', `${running[i] ? 'Stop' : 'Start'} ${names[i]}`);
+    card.querySelector('.apply').hidden = !running[i];
+  });
+  $('startBoth').disabled = running.every(Boolean);
+  $('stopBoth').disabled = !running.some(Boolean);
+  clearTimeout(idleTimer);
+  if (running.some(Boolean)) {
+    if (recorder.state === 'paused') recorder.resume();
+    if (wasLive) $('status').textContent = 'Live';
+  } else {
+    $('status').textContent = 'Both are stopped. The pod is still running and costs the same.';
+    // Leave time for what is already buffered to play.
+    idleTimer = setTimeout(() => { if (recorder.state === 'recording') recorder.pause(); }, 1000);
+  }
+}
+$('startBoth').onclick = () => startAgents([0, 1].filter(i => !running[i]));
+$('stopBoth').onclick = () => send({ type: 'stop', agents: [0, 1] });
 $('sayForm').onsubmit = event => {
   event.preventDefault();
   const text = $('line').value.trim();
@@ -337,6 +390,9 @@ function finish(problem) {
   if (ended) return;
   ended = true;
   showError(problem);
+  clearTimeout(idleTimer);
+  cards.forEach((card, i) => card.append($('fields' + i)));
+  showNames();
   socket.close();
   for (const source of sources) source.stop();
   if (recorder.state !== 'inactive') recorder.stop();
@@ -344,7 +400,7 @@ function finish(problem) {
   setTimeout(() => context.close(), 500);
   for (const { orb } of tracks) orb.style.setProperty('--level', 0);
   $('status').textContent = 'Conversation ended. Remember to stop your pod when you are done.';
-  $('pause').hidden = $('stop').hidden = $('sayForm').hidden = true;
+  $('startBoth').hidden = $('stopBoth').hidden = $('speakers').hidden = $('notice').hidden = $('stop').hidden = $('sayForm').hidden = true;
   $('again').hidden = false;
   if (!wasLive) { $('live').hidden = true; $('setup').hidden = false; }
 }
