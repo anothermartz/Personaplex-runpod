@@ -16,9 +16,11 @@ Based on https://github.com/surebabu2007/Personaplex-oneclicker
 2. Click the "Any Region" drop-down and select yours, then select a GPU: <br>
 *(⚠️ NOTE: You MUST select a GPU with at least **20GB** of VRAM or it will crash with an Out of Memory error!)* <br> <br>
 <ins>**Recommended GPUs:**</ins>
-   * **RTX 3090 / RTX A6000 / RTX PRO 4500 / RTX 4090:** Best balance of speed and price.
+   * **RTX A6000 / RTX PRO 4500 / RTX 4090:** Best balance of speed and price.
    * **RTX 5090 /  Other expensive GPUs:** They'll work great but are completely overkill, only use if availability calls for it. <br> <br>
    
+   **For two agents talking to each other (the `/duet` page), use an RTX 4090 or faster.** Two agents need more from the GPU than one. The RTX 4090 kept up in testing, but an RTX A6000 lagged.
+
    **Not recommended: RTX A5000 / RTX A4500 / RTX 4000 Ada.** The A5000 was too slow for live chat in testing, with replies falling further and further behind. The other two are untested, but likely to have the same problem.
 
    *If the GPU list has a CUDA version filter, choose **12.8 or newer**. Machines with older NVIDIA drivers may not be able to start this template.*
@@ -37,7 +39,7 @@ Based on https://github.com/surebabu2007/Personaplex-oneclicker
 ## 🗣️ Two agents talking to each other
 Click **Listen to two agents talk to each other** at the top of the page, or add `/duet` to the address. Give each agent a name, voice and prompt, then listen to them live.
 
-* Both agents run on one pod and share one copy of the model. Choose a GPU with at least **24GB** of VRAM.
+* Both agents run on one pod and share one copy of the model. Choose an **RTX 4090 or faster** with at least **24GB** of VRAM, because slower cards such as the RTX A6000 lag.
 * Only one conversation runs at a time, either yours or theirs.
 * Use **Let ... speak** to hand one of them the floor. Or turn on **Auto turns**, before or during the conversation, to stop long turns and fill silences by itself.
 * You don't need a microphone. You can set each volume, make an agent say a line, and download the recording at the end. Each agent is on its own channel, left and right, so you can edit them separately.
