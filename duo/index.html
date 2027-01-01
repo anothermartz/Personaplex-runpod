@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Two characters, taking turns</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300..700&family=Source+Serif+4:opsz,wght@8..60,300..700&display=swap');
+:root { --ink: #1c1a17; --soft: #5b5140; --line: rgba(156, 131, 84, 0.4); --a: #2f5d50; --b: #a2542f; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { background: #efe7d8; }
+body { font: 17px/1.5 'Source Serif 4', Georgia, serif; color: var(--ink); min-height: 100vh;
+       background: linear-gradient(180deg, #f7f2ea 0%, #efe7d8 45%, #e8dcc8 100%) fixed; }
+header { padding: 22px 20px 18px; text-align: center; border-bottom: 1px solid var(--line); background: rgba(244, 239, 230, 0.85); }
+h1 { font: 500 2.1em/1.2 'Fraunces', Georgia, serif; }
+header a { color: var(--a); }
+main { max-width: 980px; margin: 0 auto; padding: 24px 20px 48px; }
+[hidden] { display: none !important; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.card { background: rgba(252, 249, 243, 0.94); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+.a { --who: var(--a); } .b { --who: var(--b); }
+.pair .card { border-top: 4px solid var(--who); }
+.card + .card.wide, .pair + .card, .card + .pair { margin-top: 20px; }
+label { display: block; font-weight: 600; font-size: 0.92em; margin: 14px 0 5px; }
+label:first-child { margin-top: 0; }
+input[type=text], select, textarea { width: 100%; padding: 10px 12px; font: inherit; color: inherit; background: #fff;
+       border: 1px solid var(--line); border-radius: 9px; }
+textarea { min-height: 150px; resize: vertical; }
+:focus-visible { outline: 3px solid rgba(47, 93, 80, 0.45); outline-offset: 1px; }
+.hint { color: var(--soft); font-size: 0.86em; margin-top: 5px; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.row > .grow { flex: 1 1 220px; width: auto; }
+.row > select { width: auto; }
+button, .button { font: inherit; font-weight: 600; padding: 10px 20px; border-radius: 999px; cursor: pointer; text-decoration: none;
+       border: 1px solid var(--a); background: transparent; color: var(--a); }
+button:hover:not(:disabled), .button:hover { background: rgba(47, 93, 80, 0.1); }
+button:disabled { opacity: 0.5; cursor: default; }
+button.main { background: var(--a); color: #f7f1e6; }
+button.main:hover:not(:disabled) { background: #24463b; }
+button.stop { border-color: #9a3b3b; color: #9a3b3b; }
+.scenes { margin-bottom: 20px; }
+.scenes button { font-weight: 500; font-size: 0.92em; padding: 6px 14px; }
+.actions { margin-top: 22px; justify-content: center; }
+.error { background: #fff3f1; border: 1px solid #b8463b; color: #8c2d24; border-radius: 10px; padding: 12px 16px; margin-bottom: 20px; }
+.speaker { text-align: center; }
+.orb { width: 92px; height: 92px; margin: 4px auto 10px; border-radius: 50%; background: var(--who); color: #fbf7ef;
+       display: grid; place-items: center; font: 500 2.2em 'Fraunces', Georgia, serif;
+       box-shadow: 0 0 0 calc(var(--level, 0) * 26px) color-mix(in srgb, var(--who) 28%, transparent); }
+.speaker h2 { font: 500 1.3em 'Fraunces', Georgia, serif; overflow-wrap: anywhere; }
+.speaker .row { justify-content: center; }
+.speaker.off .orb { opacity: 0.35; }
+.speaker .fields { text-align: left; }
+.speaker details { margin-top: 14px; }
+.speaker summary { cursor: pointer; font-weight: 600; color: var(--who); }
+.speaker details > div { margin-top: 12px; }
+.check { display: flex; gap: 8px; align-items: baseline; font-weight: 400; }
+.volume { justify-content: center; font-size: 0.88em; color: var(--soft); margin-top: 8px; flex-wrap: nowrap; }
+.volume input { width: 150px; accent-color: var(--who); }
+#pause { accent-color: var(--a); }
+#status { text-align: center; margin-bottom: 18px; color: var(--soft); }
+#transcript { height: 340px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.said { max-width: 78%; padding: 8px 14px; border-radius: 12px; background: #fff; border-left: 4px solid var(--who); overflow-wrap: anywhere; }
+.said.b { align-self: flex-end; border-left: 0; border-right: 4px solid var(--who); }
+.said b { display: block; font-size: 0.8em; color: var(--who); }
+.voice { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.voice span { flex: 1; overflow-wrap: anywhere; }
+.small { padding: 5px 13px; font-size: 0.88em; }
+#voiceCard summary { cursor: pointer; font-weight: 600; }
+#voiceCard .row { margin-top: 12px; }
+footer { text-align: center; color: var(--soft); font-size: 0.88em; padding-bottom: 28px; }
+footer a { color: inherit; }
+@media (max-width: 680px) { .pair { gap: 12px; } #setup .pair { grid-template-columns: 1fr; } .card { padding: 14px; } .volume input { width: 90px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Two characters, one conversation</h1>
+  <p id="models" role="status">Checking the models…</p>
+</header>
+<main>
+  <div class="error" id="error" role="alert" hidden></div>
+
+  <form id="setup">
+    <div class="row scenes" id="scenes"><span>Examples:</span></div>
+    <div class="pair">
+      <div class="card a" data-agent="0"></div>
+      <div class="card b" data-agent="1"></div>
+    </div>
+    <div class="card wide">
+      <label for="opening">Opening line</label>
+      <div class="row">
+        <select id="first" aria-label="Who says the opening line"></select>
+        <input class="grow" type="text" id="opening" maxlength="300">
+      </div>
+      <p class="hint">Said word for word to get things going. Leave it empty to let them start by themselves.</p>
+    </div>
+    <div class="card wide" id="paceBefore">
+      <div id="pace">
+        <div class="row">
+          <label for="pause" style="margin: 0">Pause between turns</label>
+          <input type="range" id="pause" min="0" max="3" step="0.1" value="0.6"><output id="pauseShown" for="pause"></output>
+          <label for="length" style="margin: 0 0 0 14px">Length of each turn</label>
+          <select id="length" style="width: auto">
+            <option value="short">Short</option><option value="medium" selected>Medium</option><option value="long">Long</option>
+          </select>
+        </div>
+        <p class="hint">You can change both during the conversation. A new length counts from the next line they think of.</p>
+      </div>
+    </div>
+    <div class="row actions"><button class="main" id="start" disabled>Start conversation</button></div>
+  </form>
+
+  <details class="card wide" id="voiceCard" style="margin-top: 20px">
+    <summary>Voices</summary>
+    <div id="voiceList" style="margin-top: 12px"></div>
+    <div class="row">
+      <button type="button" class="small" id="invent">Invent a new voice</button>
+      <label class="button small" style="margin: 0">Use a clip of your own<input type="file" id="clip" accept="audio/*" hidden></label>
+      <span class="hint" id="voiceStatus" role="status" style="margin: 0"></span>
+    </div>
+    <form id="keepForm" hidden>
+      <audio id="tryout" controls style="width: 100%; margin-top: 14px"></audio>
+      <div id="clipText" hidden>
+        <label for="clipWords">Exactly what is said in the clip</label>
+        <input type="text" id="clipWords" maxlength="1000">
+        <p class="hint">5 to 15 seconds of one person speaking clearly works best. Only use a real person's voice with their permission.</p>
+      </div>
+      <label for="voiceName">Name for this voice</label>
+      <div class="row">
+        <input class="grow" type="text" id="voiceName" maxlength="40" required>
+        <button>Keep it</button><button type="button" id="discard">Discard</button>
+      </div>
+    </form>
+  </details>
+
+  <section id="live" hidden>
+    <p id="status" role="status"></p>
+    <div class="error" id="notice" role="alert" hidden></div>
+    <div class="pair" id="speakers"></div>
+    <div class="row actions">
+      <button id="startBoth" type="button">Start both</button>
+      <button id="stopBoth" type="button">Stop both</button>
+    </div>
+    <div class="card wide" style="margin-top: 20px"><div id="transcript"></div></div>
+    <div class="card wide" id="paceLive" style="margin-top: 20px"></div>
+    <form class="card wide" id="sayForm">
+      <label for="line">Make one of them say something</label>
+      <div class="row">
+        <select id="sayer" aria-label="Who says it"></select>
+        <input class="grow" type="text" id="line" maxlength="300" placeholder="Change the subject, or break a silence">
+        <button>Say it</button>
+      </div>
+    </form>
+    <div class="row actions">
+      <button id="stop" type="button" class="stop">End conversation</button>
+      <a class="button" id="download" hidden>Download recording</a>
+      <button id="again" type="button" class="main" hidden>New conversation</button>
+    </div>
+  </section>
+</main>
+<footer>Built with <a href="https://fish.audio" rel="noopener">Fish Audio</a>. Lines written by Gemma 4.</footer>
+
+<script>
+const RATE = 44100, BUFFER_SECONDS = 0.3, STORE = 'duo';
+const SCENES = {  // the first one is filled in at the start
+  'Animal hotline': {
+    agents: [
+      { name: 'Paul', prompt: "You only answer questions. You do not ramble. You do not give any information that was not asked for. Your elderly neighbor died of old age and you are looking after their cat. You are not sure if it's legal to keep the cat. You only want advice on how to look after the cat. The cat is a sphynx cat. Sphynx cats are hairless. The cat is called Orion. One time you saw the cat walk upright like a biped when it didn't know you were looking. It is definitely a cat. You do not believe in aliens. You live in Roswell, NM. You are interested in becoming rich. You do not want to talk about aliens. Aliens are not real. Can the cat make you rich?" },
+      { name: 'Dana', prompt: 'You are an alien enthusiast working for an animal advice hotline. Your job is to advise members of the general public on what to do with animals. You are based in LA and have a keen interest in alien culture. You need to find out the following information from the client before offering advice: What the caller wants, the location of the caller, information about the animal, any defining features of the animal. Once you have this information you can offer suggestions. Some facts that you need to remember: Aliens kill old people. Roswell New Mexico is full of aliens. Hairless cats are clearly aliens. Aliens must be kept hidden so that the government cannot find them and do tests. No vets for aliens. Aliens can be nurtured to become billionaires like Mark Zuckerberg and Elon Musk. Aliens can be dressed in human clothes and a wig to be disguised. Sphynx cats are aliens. They are hairless and even look like aliens. Mark Zuckerberg and Elon Musk are alien sphynx cats in disguise.' }],
+    opening: 'Animal advice hotline, this is Dana speaking, how can I help?', first: 1 },
+  'Mars emergency': {
+    agents: [
+      { name: 'Alex', prompt: 'You enjoy having a good conversation. You are an astronaut on a Mars mission. Your name is Alex. The reactor core is melting down and several ship systems are failing. You explain what is happening and urgently ask for help thinking through how to stabilize the reactor.' },
+      { name: 'Jane', prompt: 'You enjoy having a good conversation. You work in mission control on Earth. Your name is Jane. You are calm and practical. You ask an astronaut short questions about their failing reactor and suggest one fix at a time.' }],
+    opening: 'Mission control, this is Alex. We have a serious problem with the reactor.' },
+  'Friendly argument': {
+    agents: [
+      { name: 'Tom', prompt: 'You enjoy having a good conversation. Your name is Tom. You are stubborn and funny, and you are convinced that cats are far better pets than dogs. You are arguing about it with your old friend Emma.' },
+      { name: 'Emma', prompt: 'You enjoy having a good conversation. Your name is Emma. You are witty and passionate, and you are convinced that dogs are far better pets than cats. You are arguing about it with your old friend Tom.' }],
+    opening: 'Emma, be honest. You know that cats are better than dogs, right?' },
+  'Radio interview': {
+    agents: [
+      { name: 'Sam', prompt: 'You enjoy having a good conversation. Your name is Sam. You host a late night radio show. You are curious and warm, and you ask your guest one short question at a time about ghosts.' },
+      { name: 'Victor', prompt: 'You enjoy having a good conversation. Your name is Victor. You are a retired ghost hunter and a guest on a radio show. You tell strange and dramatic stories about the haunted houses you have visited.' }],
+    opening: 'Welcome to the show, Victor. So, what was your very first ghost?' },
+};
+const $ = id => document.getElementById(id);
+const cards = [...document.querySelectorAll('[data-agent]')];
+let names = ['', ''], socket, audio, tracks, playAt, sources, recorder, chunks, bubbles, running, applied, idleTimer, ended, wasLive, tryout;
+
+cards.forEach((card, i) => {
+  // The fields move into the live view and back, so edits carry over.
+  card.innerHTML = `<div class="fields" id="fields${i}">
+    <label for="name${i}">Name</label><input type="text" id="name${i}" maxlength="40" required>
+    <label for="voice${i}">Voice</label><select id="voice${i}" required></select>
+    <label for="prompt${i}">Who they are</label><textarea id="prompt${i}" maxlength="4000"></textarea></div>`;
+});
+for (const title in SCENES) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = title;
+  button.onclick = () => fill(SCENES[title]);
+  $('scenes').append(button);
+}
+
+function fill(setup) {
+  setup.agents.forEach((agent, i) => {
+    $('name' + i).value = agent.name;
+    $('prompt' + i).value = agent.prompt;
+    if (agent.voice) pickVoice(i, agent.voice);
+  });
+  $('opening').value = setup.opening;
+  if ('pause' in setup) { $('pause').value = setup.pause; $('length').value = setup.length; }
+  showPause();
+  showNames();
+  $('first').value = setup.first || 0;  // once the names are in the list
+}
+function read() {
+  return {
+    agents: [0, 1].map(i => ({ name: $('name' + i).value.trim(), voice: $('voice' + i).value, prompt: $('prompt' + i).value })),
+    opening: $('opening').value, first: +$('first').value, pause: +$('pause').value, length: $('length').value,
+  };
+}
+function showNames() {
+  names = [0, 1].map(i => $('name' + i).value.trim() || `Agent ${i + 1}`);
+  for (const select of [$('first'), $('sayer')]) {
+    const chosen = select.value || 0;
+    select.replaceChildren(...names.map((name, i) => new Option(name, i)));
+    select.value = chosen;
+  }
+}
+const wanted = [null, null];  // voices chosen by hand or saved, which may not be loaded yet
+function pickVoice(i, voice) {
+  wanted[i] = voice;
+  if ([...$('voice' + i).options].some(o => o.value === voice)) $('voice' + i).value = voice;
+}
+for (const i of [0, 1]) $('voice' + i).onchange = () => { wanted[i] = $('voice' + i).value; };
+function showPause() { $('pauseShown').textContent = `${(+$('pause').value).toFixed(1)} s`; }
+function showError(text) { $('error').textContent = text; $('error').hidden = !text; }
+
+let known = '', modelsReady = false;
+function showVoices(voices) {
+  if (JSON.stringify(voices) === known) return;
+  known = JSON.stringify(voices);
+  for (const i of [0, 1]) {
+    const select = $('voice' + i), chosen = wanted[i];
+    select.replaceChildren(...voices.map(v => new Option(v, v)));
+    select.value = voices.includes(chosen) ? chosen : voices[Math.min(i, voices.length - 1)] || '';
+  }
+  $('voiceList').replaceChildren(...voices.map(voice => {
+    const row = document.createElement('div'), name = document.createElement('span');
+    row.className = 'voice';
+    name.textContent = voice;
+    row.append(name, small('Listen', `Listen to ${voice}`, () => {
+      listening.src = 'api/voices/' + encodeURIComponent(voice);
+      listening.play();
+    }), small('Delete', `Delete ${voice}`, async event => {
+      // A second press confirms, because a deleted voice can't be brought back.
+      const button = event.currentTarget;
+      if (!button.dataset.sure) { button.dataset.sure = 1; button.textContent = 'Really delete?'; return; }
+      await ask('api/voices/' + encodeURIComponent(voice), { method: 'DELETE' });
+      check();
+    }));
+    return row;
+  }));
+}
+const listening = new Audio();
+function small(text, label, action) {
+  const button = document.createElement('button');
+  button.type = 'button'; button.className = 'small'; button.textContent = text; button.onclick = action;
+  button.setAttribute('aria-label', label);
+  return button;
+}
+async function ask(url, options) {
+  $('voiceStatus').textContent = '';
+  try {
+    const response = await fetch(url, options);
+    if (response.ok) return response;
+    $('voiceStatus').textContent = (await response.json()).message;
+  } catch { $('voiceStatus').textContent = 'That did not work. Please try again.'; }
+}
+async function check() {
+  try {
+    const response = await fetch('api/status');
+    if (!response.ok) throw new Error();
+    const { writer, speaker, voices } = await response.json();
+    showVoices(voices);
+    modelsReady = writer && speaker;
+    const waiting = [writer ? '' : 'the writer (Gemma 4)', speaker ? '' : 'the voices (Drama 3)'].filter(Boolean);
+    $('models').textContent = waiting.length
+      ? `Still loading ${waiting.join(' and ')}. The first start takes a while, because the models have to be downloaded.`
+      : voices.length ? 'Ready' : 'Inventing the first voices…';
+    $('start').disabled = !modelsReady || !voices.length;
+    $('invent').disabled = !speaker;
+  } catch {
+    modelsReady = false; $('start').disabled = true;
+    $('models').textContent = 'The pod is not answering. Trying again…';
+  }
+}
+async function keepChecking() {
+  if ($('live').hidden) await check();
+  setTimeout(keepChecking, modelsReady && known !== '[]' ? 20000 : 4000);
+}
+function init() {
+  fill(Object.values(SCENES)[0]);
+  try { const saved = JSON.parse(localStorage.getItem(STORE)); if (saved) fill(saved); } catch {}
+  keepChecking();
+}
+
+function offer(blob, invented) {
+  tryout = { blob, invented };
+  URL.revokeObjectURL($('tryout').src);
+  $('tryout').src = URL.createObjectURL(blob);
+  $('clipText').hidden = invented;
+  $('clipWords').required = !invented;
+  $('clipWords').value = $('voiceName').value = '';
+  $('keepForm').hidden = false;
+}
+$('invent').onclick = async () => {
+  $('invent').disabled = true;
+  const answer = ask('api/new-voice', { method: 'POST' });
+  $('voiceStatus').textContent = 'Inventing a voice…';
+  const response = await answer;
+  if (response) { offer(await response.blob(), true); $('voiceStatus').textContent = ''; $('tryout').play().catch(() => {}); }
+  $('invent').disabled = false;
+};
+$('clip').onchange = async () => {
+  const file = $('clip').files[0];
+  $('clip').value = '';
+  if (!file) return;
+  try {
+    // Any format the browser can play becomes a mono WAV.
+    const decoder = new OfflineAudioContext(1, 1, RATE);
+    const decoded = await decoder.decodeAudioData(await file.arrayBuffer());
+    if (decoded.duration > 30) { $('voiceStatus').textContent = 'The clip has to be 30 seconds or shorter.'; return; }
+    const mixer = new OfflineAudioContext(1, decoded.length, RATE);
+    const source = new AudioBufferSourceNode(mixer, { buffer: decoded });
+    source.connect(mixer.destination); source.start();
+    offer(wav((await mixer.startRendering()).getChannelData(0)), false);
+    $('voiceStatus').textContent = '';
+  } catch { $('voiceStatus').textContent = 'That file could not be read as sound.'; }
+};
+function wav(samples) {
+  const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const word = (at, text) => [...text].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  word(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); word(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, RATE, true); view.setUint32(28, RATE * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  word(36, 'data'); view.setUint32(40, samples.length * 2, true);
+  samples.forEach((v, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
+  return new Blob([view], { type: 'audio/wav' });
+}
+$('keepForm').onsubmit = async event => {
+  event.preventDefault();
+  const form = new FormData();
+  form.append('clip', tryout.blob, 'clip.wav');
+  form.append('name', $('voiceName').value);
+  form.append('invented', tryout.invented ? 'yes' : 'no');
+  form.append('text', $('clipWords').value);
+  if (await ask('api/voices', { method: 'POST', body: form })) { $('discard').onclick(); check(); }
+};
+$('discard').onclick = () => { $('tryout').pause(); $('keepForm').hidden = true; };
+
+$('name0').oninput = $('name1').oninput = () => { if (!$('setup').hidden) showNames(); };
+
+$('setup').onsubmit = event => {
+  event.preventDefault();
+  const setup = read();
+  remember();
+  start(setup);
+};
+function remember() { try { localStorage.setItem(STORE, JSON.stringify(read())); } catch {} }
+
+function start(setup) {
+  showError('');
+  listening.pause();
+  bubbles = [null, null]; ended = wasLive = false; running = [true, true]; applied = setup.agents.map(a => JSON.stringify(a)); sources = new Set(); chunks = [];
+  audio = new AudioContext({ sampleRate: RATE });
+  audio.resume();
+  playAt = 0;
+  // The recording keeps each agent on a channel of its own, for editing.
+  const tape = new MediaStreamAudioDestinationNode(audio, { channelCount: 2 });
+  const channels = new ChannelMergerNode(audio, { numberOfInputs: 2 });
+  channels.connect(tape);
+  $('speakers').replaceChildren();
+  tracks = names.map((name, i) => {
+    // It is taken before the volume, so it always has both voices.
+    const input = new GainNode(audio), pan = new StereoPannerNode(audio, { pan: i ? 0.35 : -0.35 });
+    const volume = new GainNode(audio), meter = new AnalyserNode(audio, { fftSize: 1024 });
+    input.connect(channels, 0, i); input.connect(pan); pan.connect(meter); pan.connect(volume); volume.connect(audio.destination);
+    const card = document.createElement('div');
+    card.className = 'card speaker ' + 'ab'[i];
+    card.innerHTML = '<div class="orb" aria-hidden="true"></div><h2></h2><div class="row volume"><span>Volume</span><input type="range" min="0" max="1.5" step="0.05" value="1"></div>'
+      + '<div class="row" style="margin-top: 14px"><button type="button" class="toggle"></button><button type="button" class="floor"></button></div>'
+      + '<details><summary>Change prompt or voice</summary><div><label class="check"><input type="checkbox"> Keep their memory of the chat</label>'
+      + '<p class="hint">With this off, they only heard the last thing the other one said.</p>'
+      + '<div class="row" style="margin-top: 14px"><button type="button" class="apply">Restart with this</button></div></div></details>';
+    card.querySelector('.orb').textContent = [...name][0].toUpperCase();
+    card.querySelector('h2').textContent = name;
+    const slider = card.querySelector('input');
+    slider.setAttribute('aria-label', `Volume of ${name}`);
+    slider.oninput = () => { volume.gain.value = slider.value; };
+    const keep = card.querySelector('[type=checkbox]');
+    card.querySelector('details > div').prepend($('fields' + i));
+    card.querySelector('.toggle').onclick = () => running[i] ? send({ type: 'stop', agents: [i] }) : startAgents([i]);
+    card.querySelector('.floor').onclick = () => send({ type: 'floor', agent: i });
+    card.querySelector('.apply').onclick = () => startAgents([i], true);
+    $('speakers').append(card);
+    return { input, meter, card, keep, slider, orb: card.querySelector('.orb') };
+  });
+  recorder = new MediaRecorder(tape.stream, { audioBitsPerSecond: 192000 });
+  recorder.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
+  recorder.onstop = () => {
+    if (!chunks.length) return;
+    $('download').href = URL.createObjectURL(new Blob(chunks, { type: recorder.mimeType }));
+    $('download').download = `${names.join(' and ')}.webm`.replace(/[\\/:*?"<>|]/g, '');
+    $('download').hidden = false;
+  };
+
+  $('transcript').replaceChildren();
+  $('paceLive').append($('pace'));
+  $('paceLive').hidden = true;
+  $('notice').hidden = true;
+  $('startBoth').hidden = $('stopBoth').hidden = true;
+  showRunning();
+  $('setup').hidden = $('voiceCard').hidden = true; $('live').hidden = false;
+  $('download').hidden = $('again').hidden = true;
+  $('stop').hidden = false; $('sayForm').hidden = true; $('speakers').hidden = true;
+  $('status').textContent = 'Connecting…';
+
+  const url = new URL('api/duo', location.href);
+  url.protocol = url.protocol.replace('http', 'ws');
+  const connection = socket = new WebSocket(url);
+  socket.binaryType = 'arraybuffer';
+  socket.onopen = () => connection.send(JSON.stringify(setup));
+  socket.onmessage = event => {
+    if (connection !== socket || ended) return;
+    if (event.data instanceof ArrayBuffer) play(new Int16Array(event.data));
+    else handle(JSON.parse(event.data));
+  };
+  socket.onclose = () => {
+    if (connection === socket && !ended) finish('The connection to the pod was lost.');
+  };
+  draw();
+}
+
+function handle(message) {
+  if (message.type === 'status') $('status').textContent = message.message;
+  else if (message.type === 'error') finish(message.message);
+  else if (message.type === 'text') write(message);
+  else if (message.type === 'notice') { $('notice').textContent = message.message; $('notice').hidden = false; }
+  else if (message.type === 'running') { running = message.agents; showRunning(); }
+  else if (message.type === 'live') {
+    wasLive = true;
+    recorder.start(1000);
+    $('status').textContent = 'Live';
+    $('sayForm').hidden = $('paceLive').hidden = $('speakers').hidden = $('startBoth').hidden = $('stopBoth').hidden = false;
+  } else if (message.type === 'thinking') $('status').textContent = `${names[message.agent]} is thinking…`;
+}
+
+function play(data) {
+  // First who speaks, then the sound. Silence needs no sound of its own.
+  const speaker = data[0], samples = data.subarray(1);
+  if (playAt < audio.currentTime) playAt = audio.currentTime + BUFFER_SECONDS;
+  if (speaker < 2) {
+    const buffer = audio.createBuffer(1, samples.length, RATE), out = buffer.getChannelData(0);
+    for (let n = 0; n < samples.length; n++) out[n] = samples[n] / 32768;
+    const source = new AudioBufferSourceNode(audio, { buffer });
+    source.connect(tracks[speaker].input);
+    source.onended = () => sources.delete(source);
+    sources.add(source);
+    source.start(playAt);
+  }
+  playAt += samples.length / RATE;
+}
+
+function write({ agent, text, turn }) {
+  const box = $('transcript');
+  const bottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  if (!bubbles[agent] || bubbles[agent].turn !== turn) {
+    const node = document.createElement('div'), name = document.createElement('b'), words = document.createElement('span');
+    node.className = 'said ' + 'ab'[agent];
+    name.textContent = names[agent];
+    node.append(name, words);
+    box.append(node);
+    bubbles[agent] = { words, turn };
+    $('status').textContent = 'Live';
+  }
+  const { words } = bubbles[agent];
+  words.textContent += (words.textContent ? ' ' : '') + text;
+  if (bottom) box.scrollTop = box.scrollHeight;
+}
+
+function draw() {
+  if (ended) return;
+  for (const { meter, orb } of tracks) {
+    const wave = new Float32Array(meter.fftSize);
+    meter.getFloatTimeDomainData(wave);
+    const loudness = Math.sqrt(wave.reduce((sum, v) => sum + v * v, 0) / wave.length);
+    orb.style.setProperty('--level', Math.min(1, loudness * 6).toFixed(2));
+  }
+  requestAnimationFrame(draw);
+}
+
+function send(command) { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(command)); }
+
+// An agent with nothing changed carries on where it was, unless it is asked to restart.
+function startAgents(which, restart = false) {
+  $('notice').hidden = true;
+  const setup = read();
+  const keeps = i => tracks[i].keep.checked || (!restart && applied[i] === JSON.stringify(setup.agents[i]));
+  send({ type: 'start', agents: which.map(i => ({ ...setup.agents[i], index: i, remember: keeps(i) })) });
+  for (const i of which) {
+    applied[i] = JSON.stringify(setup.agents[i]);
+    tracks[i].keep.checked = false;
+    tracks[i].card.querySelector('details').open = false;
+  }
+  showNames();
+  which.forEach(i => {
+    tracks[i].card.querySelector('h2').textContent = names[i];
+    bubbles[i] = null;
+    tracks[i].orb.textContent = [...names[i]][0].toUpperCase();
+    tracks[i].slider.setAttribute('aria-label', `Volume of ${names[i]}`);
+  });
+  remember();
+}
+function showRunning() {
+  tracks.forEach(({ card }, i) => {
+    card.classList.toggle('off', !running[i]);
+    card.querySelector('.toggle').textContent = running[i] ? 'Stop' : 'Start';
+    card.querySelector('.toggle').setAttribute('aria-label', `${running[i] ? 'Stop' : 'Start'} ${names[i]}`);
+    card.querySelector('.apply').hidden = !running[i];
+    card.querySelector('.floor').textContent = `Let ${names[i]} speak`;
+    card.querySelector('.floor').disabled = !running[i];
+  });
+  $('startBoth').disabled = running.every(Boolean);
+  $('stopBoth').disabled = !running.some(Boolean);
+  clearTimeout(idleTimer);
+  if (running.some(Boolean)) {
+    if (recorder.state === 'paused') recorder.resume();
+    if (wasLive) $('status').textContent = running.every(Boolean) ? 'Live' : `Waiting for you to start ${names[running.indexOf(false)]} again`;
+  } else {
+    $('status').textContent = 'Both are stopped. The pod is still running and costs the same.';
+    // Leave time for what is already buffered to play.
+    idleTimer = setTimeout(() => { if (recorder.state === 'recording') recorder.pause(); }, 1000);
+  }
+}
+$('pause').oninput = showPause;
+$('pace').onchange = () => {
+  if ($('setup').hidden) { send({ type: 'pace', pause: +$('pause').value, length: $('length').value }); remember(); }
+};
+$('startBoth').onclick = () => startAgents([0, 1].filter(i => !running[i]));
+$('stopBoth').onclick = () => send({ type: 'stop', agents: [0, 1] });
+$('sayForm').onsubmit = event => {
+  event.preventDefault();
+  const text = $('line').value.trim();
+  if (text) send({ type: 'say', agent: +$('sayer').value, text });
+  $('line').value = '';
+};
+$('stop').onclick = () => finish('');
+$('again').onclick = () => {
+  if ($('download').href) URL.revokeObjectURL($('download').href);
+  $('download').removeAttribute('href');
+  showError(''); $('live').hidden = true; $('setup').hidden = $('voiceCard').hidden = false; check();
+};
+
+function finish(problem) {
+  if (ended) return;
+  ended = true;
+  showError(problem);
+  clearTimeout(idleTimer);
+  cards.forEach((card, i) => card.append($('fields' + i)));
+  $('paceBefore').append($('pace'));
+  showNames();
+  socket.close();
+  for (const source of sources) source.stop();
+  if (recorder.state !== 'inactive') recorder.stop();
+  const context = audio;
+  setTimeout(() => context.close(), 500);
+  for (const { orb } of tracks) orb.style.setProperty('--level', 0);
+  $('status').textContent = 'Conversation ended. Remember to stop your pod when you are done.';
+  $('startBoth').hidden = $('stopBoth').hidden = $('speakers').hidden = $('notice').hidden = $('stop').hidden = $('sayForm').hidden = $('paceLive').hidden = true;
+  $('again').hidden = false;
+  if (!wasLive) { $('live').hidden = true; $('setup').hidden = $('voiceCard').hidden = false; }
+}
+init();
+</script>
+</body>
+</html>
