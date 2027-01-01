@@ -179,7 +179,7 @@ class Models:
 
 def clean_line(text: str, name: str) -> str:
     """Keep only what should be said aloud, plus short cues such as [laughs]."""
-    text = re.sub(rf"^[\s*]*{re.escape(name)}[\s*]*:[\s*]*(?=\S)", "", text, flags=re.IGNORECASE)
+    text = re.sub(rf"^[\s*]*{re.escape(name)}[\s*]*:\**\s*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]*>", "", text)  # also keeps out the speech model's own control tags
     text = re.sub(r"\[[^\]]{31,}\]", "", text)
     # A stage direction such as *smiles* goes, while a *stressed* word inside a sentence stays.

@@ -34,6 +34,7 @@ class CleanLine(unittest.TestCase):
             ("Dana: I *really* mean it. [laughs]", "I really mean it. [laughs]"),
             ("*waves* Hi. *looks around* Who's there?", "Hi. Who's there?"),
             ("**Dana:** Hi.", "Hi."),
+            ("Dana: *smiles* Hi.", "Hi."),
             ("“Well, hello.”", "Well, hello."),
             ("<|speaker:3|>Hi.", "Hi."),
             ("One sentence. And then it was cut", "One sentence."),
