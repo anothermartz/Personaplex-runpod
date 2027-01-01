@@ -129,7 +129,12 @@ button.stop { border-color: #9a3b3b; color: #9a3b3b; }
 
 <script>
 const RATE = 24000, BUFFER_SECONDS = 0.3, STORE = 'personaplex-duet';
-const SCENES = {
+const SCENES = {  // the first one is filled in at the start
+  'Animal hotline': {
+    agents: [
+      { name: 'Paul', voice: 'NATM2.pt', prompt: "You only answer questions. You do not ramble. You do not give any information that was not asked for. Your elderly neighbor died of old age and you are looking after their cat. You are not sure if it's legal to keep the cat. You only want advice on how to look after the cat. The cat is a sphynx cat. Sphynx cats are hairless. The cat is called Orion. One time you saw the cat walk upright like a biped when it didn't know you were looking. It is definitely a cat. You do not believe in aliens. You live in Roswell, NM. You are interested in becoming rich. You do not want to talk about aliens. Aliens are not real. Can the cat make you rich?" },
+      { name: 'Dana', voice: 'NATF2.pt', prompt: 'You are an alien enthusiast working for an animal advice hotline. Your job is to advise members of the general public on what to do with animals. You are based in LA and have a keen interest in alien culture. You need to find out the following information from the client before offering advice: What the caller wants, the location of the caller, information about the animal, any defining features of the animal. Once you have this information you can offer suggestions. Some facts that you need to remember: Aliens kill old people. Roswell New Mexico is full of aliens. Hairless cats are clearly aliens. Aliens must be kept hidden so that the government cannot find them and do tests. No vets for aliens. Aliens can be nurtured to become billionaires like Mark Zuckerberg and Elon Musk. Aliens can be dressed in human clothes and a wig to be disguised. Sphynx cats are aliens. They are hairless and even look like aliens. Mark Zuckerberg and Elon Musk are alien sphynx cats in disguise.' }],
+    opening: 'Animal advice hotline, this is Dana speaking, how can I help?', first: 1 },
   'Mars emergency': {
     agents: [
       { name: 'Alex', voice: 'NATM1.pt', prompt: 'You enjoy having a good conversation. You are an astronaut on a Mars mission. Your name is Alex. The reactor core is melting down and several ship systems are failing. You explain what is happening and urgently ask for help thinking through how to stabilize the reactor.' },
@@ -172,9 +177,9 @@ function fill(setup) {
     if ([...$('voice' + i).options].some(o => o.value === agent.voice)) $('voice' + i).value = agent.voice;
   });
   $('opening').value = setup.opening;
-  $('first').value = setup.first || 0;
   if ('auto_turns' in setup) { $('auto').checked = setup.auto_turns; $('limit').value = setup.turn_limit; }
   showNames();
+  $('first').value = setup.first || 0;  // once the names are in the list
 }
 function read() {
   return {
